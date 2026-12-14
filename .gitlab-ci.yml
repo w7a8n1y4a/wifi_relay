@@ -1,0 +1,34 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_TAG'
+
+stages:
+  - build
+  - release
+
+default:
+  tags:
+    - shell-main-pc
+
+build:
+  stage: build
+  parallel:
+    matrix:
+      - TARGET: [esp8266, esp32, esp32s2, esp32s3, esp32s31, esp32c2, esp32c3, esp32c5, esp32c6, esp32c61]
+  script:
+    - make release "TARGET=$TARGET" "SDK_DIR=$CI_PROJECT_DIR/.deps/pepeunit_esp_idf_client"
+  artifacts:
+    name: "wifi-relay-$CI_COMMIT_REF_SLUG-$TARGET"
+    paths:
+      - dist/wifi-relay-${TARGET}.bin
+      - dist/wifi-relay-${TARGET}-factory.bin
+    expire_in: 1 month
+
+publish:
+  stage: release
+  needs:
+    - job: build
+      artifacts: true
+  resource_group: "firmware-release-$CI_COMMIT_REF_SLUG"
+  script:
+    - bash ci/publish-release.sh

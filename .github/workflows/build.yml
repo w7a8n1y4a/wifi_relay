@@ -1,0 +1,31 @@
+name: Build firmware
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp8266, esp32, esp32s2, esp32s3, esp32s31, esp32c2, esp32c3, esp32c5, esp32c6, esp32c61]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build in Docker
+        env:
+          CHIP: ${{ matrix.target }}
+        run: make release "TARGET=$CHIP"
+      - name: Upload firmware files
+        uses: actions/upload-artifact@v4
+        with:
+          name: wifi-relay-${{ matrix.target }}
+          path: |
+            dist/wifi-relay-${{ matrix.target }}.bin
+            dist/wifi-relay-${{ matrix.target }}-factory.bin
+          if-no-files-found: error

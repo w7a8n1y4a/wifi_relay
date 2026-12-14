@@ -1,3 +1,9 @@
-env.json
-schema.json
-log.json
+.env
+.env.*
+!.env.example
+/build/
+/dist/
+/.deps/
+/esp8266/build/
+/esp8266/sdkconfig
+/esp8266/sdkconfig.old
