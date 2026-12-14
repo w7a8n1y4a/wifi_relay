@@ -428,6 +428,9 @@ static bool topics_fetch(void)
 
 static bool mqtt_start(void)
 {
+    bool secure = relay_mqtt_tls(&settings);
+    if (secure && !relay_tls_prepare()) return false;
+
     esp_mqtt_client_config_t config = {
         .event_handle = mqtt_event,
         .host = settings.broker,
@@ -436,8 +439,8 @@ static bool mqtt_start(void)
         .password = "",
         .client_id = settings.uuid,
         .keepalive = settings.keepalive,
-        .cert_pem = relay_mqtt_tls(&settings) ? settings.ca : NULL,
-        .transport = relay_mqtt_tls(&settings) ? MQTT_TRANSPORT_OVER_SSL : MQTT_TRANSPORT_OVER_TCP,
+        .use_global_ca_store = secure,
+        .transport = secure ? MQTT_TRANSPORT_OVER_SSL : MQTT_TRANSPORT_OVER_TCP,
         .disable_auto_reconnect = true,
         .buffer_size = 768,
         .task_stack = 4096,
@@ -517,7 +520,6 @@ static bool settings_refresh(void)
                             strcmp(settings.token, next.token) != 0;
     bool transport_changed = wifi_changed || identity_changed ||
                              strcmp(settings.broker, next.broker) != 0 ||
-                             strcmp(settings.ca, next.ca) != 0 ||
                              settings.broker_port != next.broker_port ||
                              settings.keepalive != next.keepalive;
     if (wifi_changed) {

@@ -16,7 +16,6 @@ typedef struct {
     const char *token;
     const char *tag;
     const char *broker;
-    const char *ca;
     char origin[160];
     char uuid[37];
     int broker_port;

@@ -9,7 +9,9 @@
 
 #include "esp_http_client.h"
 #include "esp_image_format.h"
+#include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_tls.h"
 
 #define URL_LIMIT 2048
 #define OTA_BLOCK_BYTES 1024
@@ -23,6 +25,23 @@ typedef struct {
 typedef struct {
     char *location;
 } header_data_t;
+
+bool relay_tls_prepare(void)
+{
+    static bool ready;
+    if (ready) return true;
+
+    extern const unsigned char roots_start[] asm("_binary_tls_roots_pem_start");
+    extern const unsigned char roots_end[] asm("_binary_tls_roots_pem_end");
+    esp_err_t err = esp_tls_set_global_ca_store(roots_start, roots_end - roots_start);
+    if (err != ESP_OK) {
+        esp_tls_free_global_ca_store();
+        ESP_LOGE("wifi_relay", "Could not load built-in TLS roots: %s", esp_err_to_name(err));
+        return false;
+    }
+    ready = true;
+    return true;
+}
 
 static esp_err_t header_callback(esp_http_client_event_t *event)
 {
@@ -60,12 +79,13 @@ static esp_http_client_handle_t open_http(const relay_config_t *config,
     size_t origin_length;
     bool secure = strncmp(url, "https://", 8) == 0;
     if (!relay_origin(url, &origin_length) ||
-        (secure ? !*config->ca : strncmp(config->origin, "http://", 7) != 0)) {
+        (!secure && strncmp(config->origin, "http://", 7) != 0) ||
+        (secure && !relay_tls_prepare())) {
         return NULL;
     }
     esp_http_client_config_t request = {
         .url = url,
-        .cert_pem = secure ? config->ca : NULL,
+        .use_global_ca_store = secure,
         .timeout_ms = 5000,
         .disable_auto_redirect = true,
         .buffer_size = 768,

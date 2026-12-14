@@ -173,7 +173,6 @@ bool relay_config_parse(const char *text, size_t length, relay_config_t *result)
         !get_string(values, TAG_KEY, NULL, 1024, &result->tag) ||
         !get_string(values, "PUC_WIFI_SSID", NULL, 32, &result->ssid) ||
         !get_string(values, "PUC_WIFI_PASS", "", 64, &result->password) ||
-        !get_string(values, "PUC_TLS_CA", "", 4096, &result->ca) ||
         !get_int(values, "PIN_RELAY", -1, -1, 16, &result->pin) ||
         !get_int(values, "PIN_RELAY_PWM_FREQUENCY", 10000, 1, 10000, &hz) ||
         !get_int(values, "PU_MQTT_PORT", 1883, 1, 65535, &result->broker_port) ||
@@ -195,9 +194,7 @@ bool relay_config_parse(const char *text, size_t length, relay_config_t *result)
         !result->token || !unit_uuid(result->token, result->uuid)) {
         goto invalid;
     }
-    bool secure = strcmp(scheme, "https") == 0;
-    if ((!secure && strcmp(scheme, "http") != 0) ||
-        ((secure || relay_mqtt_tls(result)) && !*result->ca)) {
+    if (strcmp(scheme, "https") != 0 && strcmp(scheme, "http") != 0) {
         goto invalid;
     }
     result->pwm_hz = (unsigned)hz;

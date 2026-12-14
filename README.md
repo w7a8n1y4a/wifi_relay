@@ -27,7 +27,7 @@ The device publishes its last accepted command on `last_command` every 5 seconds
 ## Installation
 
 1. Create a Wi-Fi Relay Unit in Pepeunit. Select the tag manually under **Version** and choose `wifi-relay-CHIP.bin` for your device's chip under **Release asset**. The same file is used for USB installation and OTA updates.
-2. In **Environment variables**, enter your Wi-Fi settings and set `PIN_RELAY` to the GPIO wired to the relay. Set `RELAY_ACTIVE_LOW=true` for an active-low relay module. For ESP8266 with HTTPS or MQTT over TLS, set `PUC_TLS_CA` to the root CA in PEM format. Save the settings.
+2. In **Environment variables**, enter the network name in `PUC_WIFI_SSID` and the password in `PUC_WIFI_PASS`. Leave the password empty for an open network. Set `PIN_RELAY` to the GPIO wired to the relay and `RELAY_ACTIVE_LOW=true` for an active-low module. Save the settings.
 3. In **Unit files**, download the selected firmware and `.env`. Connect the board over USB and write both files from your download directory. [Install esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32/installation.html).
 
    ```sh
@@ -37,6 +37,21 @@ The device publishes its last accepted command on `last_command` every 5 seconds
 
    Replace `PORT` with the device's serial port and `CHIP` with the chip name in the downloaded filename. For ESP8266, write `.env` at `0x11000` instead.
 4. Check that the Unit appears online in Pepeunit.
+
+When `PIN_RELAY=-1`, the firmware uses the default GPIO for its platform.
+
+| Platform | Default GPIO |
+| --- | ---: |
+| `esp8266` | 5 |
+| `esp32` | 23 |
+| `esp32s2` | 16 |
+| `esp32s3` | 16 |
+| `esp32s31` | 16 |
+| `esp32c2` | 4 |
+| `esp32c3` | 4 |
+| `esp32c5` | 4 |
+| `esp32c6` | 18 |
+| `esp32c61` | 4 |
 
 ## Environment
 
@@ -86,6 +101,7 @@ The device publishes its last accepted command on `last_command` every 5 seconds
   "PUC_WIFI_SSID": {
     "type": "string",
     "max_length": 32,
+    "example": "<SSID>",
     "description": "Wi-Fi network name.",
     "optional": false,
     "nullable": false
@@ -95,14 +111,8 @@ The device publishes its last accepted command on `last_command` every 5 seconds
     "max_length": 64,
     "optional": true,
     "secret": true,
-    "description": "Wi-Fi password. Omit for an open network.",
-    "nullable": false
-  },
-  "PUC_TLS_CA": {
-    "type": "string",
-    "max_length": 4096,
-    "optional": true,
-    "description": "PEM root CA for ESP8266 HTTPS and MQTT TLS.",
+    "example": "<PASSWORD>",
+    "description": "Wi-Fi password. Leave empty for an open network.",
     "nullable": false
   }
 }
