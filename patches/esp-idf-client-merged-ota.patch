@@ -1,0 +1,9 @@
+--- a/src/pu_network.c
++++ b/src/pu_network.c
+@@ -796,2 +796,4 @@ static uint32_t factory_app_offset(const uint8_t *image, size_t length) {
+-  if (image == NULL || image[0] != PU_OTA_IMAGE_MAGIC ||
+-      length < PU_OTA_PTABLE_OFF + sizeof(esp_partition_info_t)) {
++  /* Some targets place the bootloader after the start of the merged image. */
++  if (image == NULL ||
++      length < PU_OTA_PTABLE_OFF + sizeof(esp_partition_info_t) ||
++      image[CONFIG_BOOTLOADER_OFFSET_IN_FLASH] != PU_OTA_IMAGE_MAGIC) {

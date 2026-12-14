@@ -25,7 +25,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: wifi-relay-${{ matrix.target }}
-          path: |
-            dist/wifi-relay-${{ matrix.target }}.bin
-            dist/wifi-relay-${{ matrix.target }}-factory.bin
+          path: dist/wifi-relay-${{ matrix.target }}.bin
           if-no-files-found: error

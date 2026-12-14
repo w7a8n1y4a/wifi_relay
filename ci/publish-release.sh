@@ -8,13 +8,12 @@ target_list=$(make --no-print-directory targets)
 mapfile -t targets <<< "$target_list"
 files=()
 for target in "${targets[@]}"; do
-    for name in "wifi-relay-${target}.bin" "wifi-relay-${target}-factory.bin"; do
-        if [[ ! -s "dist/$name" ]]; then
-            printf 'Missing firmware: dist/%s\n' "$name" >&2
-            exit 1
-        fi
-        files+=("$name")
-    done
+    name="wifi-relay-${target}.bin"
+    if [[ ! -s "dist/$name" ]]; then
+        printf 'Missing firmware: dist/%s\n' "$name" >&2
+        exit 1
+    fi
+    files+=("$name")
 done
 
 project_url="${CI_API_V4_URL%/}/projects/$CI_PROJECT_ID"

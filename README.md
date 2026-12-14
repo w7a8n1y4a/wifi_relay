@@ -26,17 +26,17 @@ The device publishes its last accepted command on `last_command` every 5 seconds
 
 ## Installation
 
-1. Create a Wi-Fi Relay Unit in Pepeunit. Select the tag manually under **Version** and choose `wifi-relay-CHIP-factory.bin` for your device's chip under **Release asset**.
+1. Create a Wi-Fi Relay Unit in Pepeunit. Select the tag manually under **Version** and choose `wifi-relay-CHIP.bin` for your device's chip under **Release asset**. The same file is used for USB installation and OTA updates.
 2. In **Environment variables**, enter your Wi-Fi settings and set `PIN_RELAY` to the GPIO wired to the relay. Set `RELAY_ACTIVE_LOW=true` for an active-low relay module. For ESP8266 with HTTPS or MQTT over TLS, set `PUC_TLS_CA` to the root CA in PEM format. Save the settings.
 3. In **Unit files**, download the selected firmware and `.env`. Connect the board over USB and write both files from your download directory. [Install esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32/installation.html).
 
    ```sh
-   esptool --port PORT --after no-reset write-flash 0x0 wifi-relay-CHIP-factory.bin
+   esptool --port PORT --after no-reset write-flash 0x0 wifi-relay-CHIP.bin
    esptool --port PORT write-flash 0x1C000 .env
    ```
 
    Replace `PORT` with the device's serial port and `CHIP` with the chip name in the downloaded filename. For ESP8266, write `.env` at `0x11000` instead.
-4. Once the Unit appears online, open **Settings** and select `wifi-relay-CHIP.bin` on the same tag for future updates.
+4. Check that the Unit appears online in Pepeunit.
 
 ## Environment
 

@@ -21,7 +21,6 @@ build:
     name: "wifi-relay-$CI_COMMIT_REF_SLUG-$TARGET"
     paths:
       - dist/wifi-relay-${TARGET}.bin
-      - dist/wifi-relay-${TARGET}-factory.bin
     expire_in: 1 month
 
 publish:

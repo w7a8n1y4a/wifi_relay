@@ -19,12 +19,12 @@ $(error Unsupported TARGET $(TARGET). Choose one of $(TARGETS))
 endif
 
 PROJECT := $(CURDIR)/build/$(TARGET)/project
+SDK_STAGE := $(PROJECT)/pepeunit_esp_idf_client
 DIST := $(CURDIR)/dist
 ARTIFACT := wifi-relay-$(TARGET)
-APP_IMAGE := $(if $(filter esp8266,$(TARGET)),esp8266/build/wifi-relay-esp8266.bin,$(PROJECT)/out/wifi_relay.bin)
 DOCKER := docker run --rm --user $(shell id -u):$(shell id -g) --env HOME=/tmp
 IDF := $(DOCKER) --mount "type=bind,source=$(PROJECT),target=/project" \
-       --mount "type=bind,source=$(abspath $(SDK_DIR)),target=/opt/pepeunit_esp_idf_client,readonly" \
+       --mount "type=bind,source=$(SDK_STAGE),target=/opt/pepeunit_esp_idf_client,readonly" \
        --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory \
        --env GIT_CONFIG_VALUE_0=/opt/esp/idf/components/openthread/openthread \
        --workdir /project $(ESP32_IMAGE) idf.py -B /project/out \
@@ -32,7 +32,8 @@ IDF := $(DOCKER) --mount "type=bind,source=$(PROJECT),target=/project" \
 RTOS := $(DOCKER) --platform linux/amd64 \
         --mount "type=bind,source=$(CURDIR),target=/project" \
         --workdir /project/esp8266 $(ESP8266_IMAGE)
-MERGE := $(DOCKER) --mount "type=bind,source=$(CURDIR),target=/project" \
+MERGE := $(DOCKER) --mount "type=bind,source=$(CURDIR),target=/project,readonly" \
+         --mount "type=bind,source=$(abspath $(DIST)),target=/output" \
          --workdir /project $(ESP32_IMAGE) python -m esptool --chip esp8266
 
 .PHONY: sdk build ota release provision targets prepare
@@ -56,8 +57,7 @@ build:
 
 release: build
 	mkdir -p "$(DIST)"
-	cp "$(APP_IMAGE)" "$(DIST)/$(ARTIFACT).bin"
-	$(MERGE) merge-bin -o /project/dist/$(ARTIFACT)-factory.bin \
+	$(MERGE) merge-bin -o /output/$(ARTIFACT).bin \
 	  0x0 esp8266/build/bootloader/bootloader.bin \
 	  0x8000 esp8266/build/partitions.bin \
 	  0xF000 esp8266/build/ota_data_initial.bin \
@@ -67,34 +67,34 @@ ENV_OFFSET := 0x1C000
 ENV_BYTES := 16384
 
 prepare: sdk
-	mkdir -p "$(PROJECT)"
+	mkdir -p "$(SDK_STAGE)"
 	cp CMakeLists.txt sdkconfig.defaults partitions.csv "$(PROJECT)/"
 	cp -R main common "$(PROJECT)/"
+	cp -R "$(SDK_DIR)/CMakeLists.txt" "$(SDK_DIR)/Kconfig" "$(SDK_DIR)/idf_component.yml" \
+	  "$(SDK_DIR)/include" "$(SDK_DIR)/src" "$(SDK_STAGE)/"
+	patch --batch --forward --quiet -p1 -d "$(SDK_STAGE)" < patches/esp-idf-client-merged-ota.patch
 
 build: prepare
 	$(IDF) build
 
 release: prepare
 	mkdir -p "$(DIST)"
-	$(IDF) build merge-bin -o /project/out/factory.bin
-	cp "$(APP_IMAGE)" "$(DIST)/$(ARTIFACT).bin"
-	cp "$(PROJECT)/out/factory.bin" "$(DIST)/$(ARTIFACT)-factory.bin"
+	$(IDF) build merge-bin -o /project/out/release.bin
+	cp "$(PROJECT)/out/release.bin" "$(DIST)/$(ARTIFACT).bin"
 endif
 
-ota: build
-	mkdir -p "$(DIST)"
-	cp "$(APP_IMAGE)" "$(DIST)/$(ARTIFACT).bin"
+ota: release
 
 # Run only for first provisioning or a deliberate full reinstall on a physical board.
 provision:
 	@test -s "$(ENV_FILE)" || { echo 'Set ENV_FILE to the downloaded Unit .env'; exit 1; }
 	@test "$$(wc -c < "$(ENV_FILE)")" -le "$(ENV_BYTES)" || { echo '.env exceeds the staging partition'; exit 1; }
-	@test -s "$(DIST)/$(ARTIFACT)-factory.bin" || { echo 'Run make release for this TARGET first'; exit 1; }
+	@test -s "$(DIST)/$(ARTIFACT).bin" || { echo 'Run make release for this TARGET first'; exit 1; }
 	$(DOCKER) --device="$(PORT)" --group-add "$$(stat -c %g "$(PORT)")" \
 	  --mount "type=bind,source=$(DIST),target=/images,readonly" \
 	  --mount "type=bind,source=$(abspath $(ENV_FILE)),target=/provision.env,readonly" \
 	  $(ESP32_IMAGE) python -m esptool --chip $(TARGET) --port "$(PORT)" --baud $(BAUD) \
-	  --after no-reset write-flash 0x0 "/images/$(ARTIFACT)-factory.bin"
+	  --after no-reset write-flash 0x0 "/images/$(ARTIFACT).bin"
 	$(DOCKER) --device="$(PORT)" --group-add "$$(stat -c %g "$(PORT)")" \
 	  --mount "type=bind,source=$(abspath $(ENV_FILE)),target=/provision.env,readonly" \
 	  $(ESP32_IMAGE) python -m esptool --chip $(TARGET) --port "$(PORT)" --baud $(BAUD) \

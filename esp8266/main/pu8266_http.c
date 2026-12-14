@@ -8,9 +8,17 @@
 #include <strings.h>
 
 #include "esp_http_client.h"
+#include "esp_image_format.h"
 #include "esp_ota_ops.h"
 
 #define URL_LIMIT 2048
+#define OTA_BLOCK_BYTES 1024
+#define BOOTLOADER_IRAM_ADDRESS 0x40100000u
+
+typedef struct {
+    esp_image_header_t image;
+    esp_image_segment_header_t segment;
+} ota_image_head_t;
 
 typedef struct {
     char *location;
@@ -192,6 +200,72 @@ static esp_http_client_handle_t open_asset(const relay_config_t *config,
     return result;
 }
 
+static esp_err_t read_exact(esp_http_client_handle_t client, void *buffer, size_t length)
+{
+    char *cursor = buffer;
+    while (length > 0) {
+        int count = esp_http_client_read(client, cursor, length);
+        if (count <= 0) return ESP_ERR_INVALID_RESPONSE;
+        cursor += count;
+        length -= (size_t)count;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t skip_bytes(esp_http_client_handle_t client, char *block, size_t length)
+{
+    while (length > 0) {
+        size_t chunk = length < OTA_BLOCK_BYTES ? length : OTA_BLOCK_BYTES;
+        esp_err_t error = read_exact(client, block, chunk);
+        if (error != ESP_OK) return error;
+        length -= chunk;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t read_app_header(esp_http_client_handle_t client, char *block,
+                                 int *expected, ota_image_head_t *head)
+{
+    esp_err_t error = read_exact(client, head, sizeof(*head));
+    if (error != ESP_OK || head->image.magic != ESP_IMAGE_HEADER_MAGIC) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    // The combined image starts with the RTOS bootloader's IRAM segment.
+    if (head->segment.load_addr != BOOTLOADER_IRAM_ADDRESS) return ESP_OK;
+
+    const esp_partition_t *app = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    if (!app || app->address < ESP_PARTITION_TABLE_OFFSET + ESP_PARTITION_TABLE_MAX_LEN ||
+        (*expected > 0 && (size_t)*expected <= app->address)) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    error = skip_bytes(client, block, ESP_PARTITION_TABLE_OFFSET - sizeof(*head));
+    if (error != ESP_OK) return error;
+
+    size_t cursor = ESP_PARTITION_TABLE_OFFSET;
+    for (size_t index = 0; index < ESP_PARTITION_TABLE_MAX_ENTRIES; ++index) {
+        esp_partition_info_t entry;
+        error = read_exact(client, &entry, sizeof(entry));
+        if (error != ESP_OK) return error;
+        cursor += sizeof(entry);
+        if (entry.magic != ESP_PARTITION_MAGIC) break;
+        if (entry.type == ESP_PARTITION_TYPE_APP && entry.subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) {
+            if (entry.pos.offset != app->address || entry.pos.size != app->size) {
+                return ESP_ERR_INVALID_RESPONSE;
+            }
+            error = skip_bytes(client, block, app->address - cursor);
+            if (error == ESP_OK) error = read_exact(client, head, sizeof(*head));
+            if (error != ESP_OK || head->image.magic != ESP_IMAGE_HEADER_MAGIC ||
+                head->segment.load_addr == BOOTLOADER_IRAM_ADDRESS) {
+                return ESP_ERR_INVALID_RESPONSE;
+            }
+            if (*expected > 0) *expected -= app->address;
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_INVALID_RESPONSE;
+}
+
 esp_err_t relay_http_install(const relay_config_t *config, const char *url,
                              const char *dotenv, size_t length)
 {
@@ -201,23 +275,28 @@ esp_err_t relay_http_install(const relay_config_t *config, const char *url,
     header_data_t headers = {0};
     esp_http_client_handle_t client = open_asset(config, url, &expected, &headers);
     if (!client) return ESP_FAIL;
-    if (expected > 0 && (size_t)expected > partition->size) {
-        http_close(client);
-        return ESP_ERR_INVALID_SIZE;
+    char *block = malloc(OTA_BLOCK_BYTES);
+    ota_image_head_t head;
+    esp_err_t error = block ? read_app_header(client, block, &expected, &head) : ESP_ERR_NO_MEM;
+    if (error == ESP_OK && expected > 0 && (size_t)expected > partition->size) {
+        error = ESP_ERR_INVALID_SIZE;
     }
 
     esp_ota_handle_t update;
-    esp_err_t error = esp_ota_begin(partition, expected > 0 ? (size_t)expected : OTA_SIZE_UNKNOWN,
-                                    &update);
+    if (error == ESP_OK) {
+        error = esp_ota_begin(partition, expected > 0 ? (size_t)expected : OTA_SIZE_UNKNOWN,
+                              &update);
+    }
     if (error != ESP_OK) {
         http_close(client);
+        free(block);
         return error;
     }
-    char *block = malloc(1024);
-    size_t total = 0;
-    if (!block) error = ESP_ERR_NO_MEM;
+
+    error = esp_ota_write(update, &head, sizeof(head));
+    size_t total = sizeof(head);
     while (error == ESP_OK) {
-        int count = esp_http_client_read(client, block, 1024);
+        int count = esp_http_client_read(client, block, OTA_BLOCK_BYTES);
         if (count < 0) {
             error = ESP_FAIL;
         } else if (count == 0) {
