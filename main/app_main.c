@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "provision.h"
 #include "pu_client.h"
@@ -230,6 +231,34 @@ static void publish_status(void *context)
     }
 }
 
+static esp_err_t add_flash_state(pu_client_t *client, cJSON *state, void *context)
+{
+    (void)client;
+    (void)context;
+    cJSON *memory = cJSON_GetObjectItemCaseSensitive(state, "memory");
+    if (!cJSON_IsObject(memory) || cJSON_HasObjectItem(memory, "flash_free")) {
+        return ESP_OK;
+    }
+
+    /* The pinned SDK provides chip size only. The relay stores data in NVS. */
+    nvs_stats_t stats;
+    if (nvs_get_stats(RELAY_NVS_PARTITION, &stats) != ESP_OK || stats.total_entries == 0) {
+        return ESP_OK;
+    }
+    const size_t entry_bytes = 32;
+    const double free_bytes = (double)stats.available_entries * entry_bytes;
+    const double total_bytes = (double)stats.total_entries * entry_bytes;
+    cJSON *size = cJSON_GetObjectItemCaseSensitive(memory, "flash_size");
+    if (cJSON_IsNumber(size)) {
+        if (cJSON_AddNumberToObject(memory, "flash_free", free_bytes)) {
+            cJSON_SetNumberValue(size, total_bytes);
+        }
+    } else if (cJSON_AddNumberToObject(memory, "flash_size", total_bytes)) {
+        cJSON_AddNumberToObject(memory, "flash_free", free_bytes);
+    }
+    return ESP_OK;
+}
+
 static void run_relay(relay_app_t *app)
 {
     relay_settings_t current = {.gpio = -1};
@@ -345,6 +374,7 @@ void app_main(void)
     config.mqtt_tls = app.boot.mqtt_tls;
     config.callbacks.on_input = on_input;
     config.callbacks.on_config_reloaded = on_config_reloaded;
+    config.callbacks.add_state = add_flash_state;
     config.callbacks.context = &app;
     err = pu_client_create(&config, &app.client);
     if (err == ESP_OK) {

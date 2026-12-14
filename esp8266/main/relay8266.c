@@ -8,6 +8,7 @@
 
 #include "driver/gpio.h"
 #include "driver/pwm.h"
+#include "driver/rtc.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -20,11 +21,13 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/apps/sntp.h"
+#include "lwip/ip4_addr.h"
 #include "mqtt_client.h"
 #include "pu8266_config.h"
 #include "pu8266_http.h"
 #include "pu_documents.h"
 #include "relay_command.h"
+#include "spi_flash.h"
 #include "tcpip_adapter.h"
 
 #define IP_READY BIT0
@@ -96,6 +99,7 @@ static unsigned log_count, log_next;
 static char *pending_dotenv;
 static size_t pending_length;
 static uint64_t pending_until;
+static uint64_t started_at_ms;
 
 static uint64_t monotonic_ms(void)
 {
@@ -494,6 +498,28 @@ static bool add_unsigned_json(cJSON *object, const char *key, uint64_t value)
     return false;
 }
 
+static bool add_ip_address(cJSON *network, const char *key, const ip4_addr_t *ip)
+{
+    if (ip->addr == 0) return true;
+    char address[16];
+    return ip4addr_ntoa_r(ip, address, sizeof(address)) != NULL &&
+           cJSON_AddStringToObject(network, key, address) != NULL;
+}
+
+static bool add_network_state(cJSON *state)
+{
+    tcpip_adapter_ip_info_t info;
+    if (!(xEventGroupGetBits(connection_events) & IP_READY) ||
+        tcpip_adapter_get_ip_info(TCPIP_ADAPTER_IF_STA, &info) != ESP_OK ||
+        info.ip.addr == 0) {
+        return true;
+    }
+    cJSON *network = cJSON_AddObjectToObject(state, "network");
+    return network && add_ip_address(network, "ip", &info.ip) &&
+           add_ip_address(network, "netmask", &info.netmask) &&
+           add_ip_address(network, "gateway", &info.gw);
+}
+
 static void report_state(void)
 {
     cJSON *state = cJSON_CreateObject();
@@ -505,12 +531,20 @@ static void report_state(void)
     cJSON *memory = cJSON_AddObjectToObject(state, "memory");
     cJSON *cpu = cJSON_AddObjectToObject(state, "cpu");
     uint64_t now = epoch_ms();
+    size_t flash_size = spi_flash_get_chip_size();
+    uint32_t hz = 0;
+    switch (rtc_clk_cpu_freq_get()) {
+    case RTC_CPU_FREQ_80M: hz = 80000000; break;
+    case RTC_CPU_FREQ_160M: hz = 160000000; break;
+    }
     bool valid = time && memory && cpu &&
                  cJSON_AddStringToObject(state, "pu_tag_version", settings.tag) &&
-                 add_unsigned_json(time, "uptime", monotonic_ms()) &&
+                 add_unsigned_json(time, "uptime", monotonic_ms() - started_at_ms) &&
                  (!now || add_unsigned_json(time, "current_datetime", now)) &&
                  add_unsigned_json(memory, "ram_free", esp_get_free_heap_size()) &&
-                 add_unsigned_json(cpu, "cores", 1);
+                 (!flash_size || add_unsigned_json(memory, "flash_size", flash_size)) &&
+                 (!hz || add_unsigned_json(cpu, "frequency", hz)) &&
+                 add_unsigned_json(cpu, "cores", 1) && add_network_state(state);
     char *payload = valid ? cJSON_PrintUnformatted(state) : NULL;
     if (payload == NULL) {
         ESP_LOGW(TAG, "Could not encode state report");
@@ -685,6 +719,7 @@ static bool command_apply(const message_t *message)
 
 void app_main(void)
 {
+    started_at_ms = monotonic_ms();
     if (relay_config_load(&settings) != ESP_OK) {
         ESP_LOGE(TAG, "No valid .env configuration. Provision the pu_env partition.");
         return;
