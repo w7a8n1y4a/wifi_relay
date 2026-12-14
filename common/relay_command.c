@@ -179,8 +179,17 @@ void relay_poll(relay_state_t *state, bool timers_enabled, uint64_t monotonic_ms
 static bool append_number(char *out, size_t capacity, size_t *used,
                           const char *field, uint64_t value)
 {
+    /* ESP8266 newlib nano does not implement the ll printf length modifier. */
+    char decimal[sizeof("18446744073709551615")];
+    char *digits = decimal + sizeof(decimal) - 1;
+    *digits = '\0';
+    do {
+        *--digits = (char)('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+
     const int length = snprintf(out + *used, capacity - *used,
-                                ",\"%s\":%" PRIu64, field, value);
+                                ",\"%s\":%s", field, digits);
     if (length < 0 || (size_t)length >= capacity - *used) {
         return false;
     }

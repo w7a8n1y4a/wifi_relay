@@ -227,7 +227,11 @@ static void publish_status(void *context)
             }
             confirmed = true;
         }
-        (void)pu_client_publish_to_topics(app->client, "last_command", status.text);
+        esp_err_t err = pu_client_publish_to_topics(app->client, "last_command", status.text);
+        if (err != ESP_OK) {
+            pu_client_log(app->client, PU_LOG_WARNING, "Could not publish last_command: %s",
+                          esp_err_to_name(err));
+        }
     }
 }
 
@@ -372,6 +376,7 @@ void app_main(void)
     config.manage_wifi = true;
     config.allow_plain_http = app.boot.allow_http;
     config.mqtt_tls = app.boot.mqtt_tls;
+    config.skip_same_version = false;
     config.callbacks.on_input = on_input;
     config.callbacks.on_config_reloaded = on_config_reloaded;
     config.callbacks.add_state = add_flash_state;
