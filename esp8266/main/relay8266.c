@@ -475,22 +475,48 @@ static bool subscribe(void)
     return pending == 0;
 }
 
+static bool add_unsigned_json(cJSON *object, const char *key, uint64_t value)
+{
+    /* The ESP8266 nano formatter omits the digits when cJSON prints a double. */
+    char decimal[sizeof("18446744073709551615")];
+    char *digits = decimal + sizeof(decimal) - 1;
+    *digits = '\0';
+    do {
+        *--digits = (char)('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+
+    cJSON *number = cJSON_CreateRaw(digits);
+    if (number == NULL) return false;
+    cJSON_AddItemToObject(object, key, number);
+    if (cJSON_GetObjectItemCaseSensitive(object, key) == number) return true;
+    cJSON_Delete(number);
+    return false;
+}
+
 static void report_state(void)
 {
     cJSON *state = cJSON_CreateObject();
-    if (state == NULL) return;
+    if (state == NULL) {
+        ESP_LOGW(TAG, "Could not allocate state report");
+        return;
+    }
     cJSON *time = cJSON_AddObjectToObject(state, "time");
     cJSON *memory = cJSON_AddObjectToObject(state, "memory");
     cJSON *cpu = cJSON_AddObjectToObject(state, "cpu");
     uint64_t now = epoch_ms();
     bool valid = time && memory && cpu &&
                  cJSON_AddStringToObject(state, "pu_tag_version", settings.tag) &&
-                 cJSON_AddNumberToObject(time, "uptime", (double)monotonic_ms()) &&
-                 (!now || cJSON_AddNumberToObject(time, "current_datetime", (double)now)) &&
-                 cJSON_AddNumberToObject(memory, "ram_free", esp_get_free_heap_size()) &&
-                 cJSON_AddNumberToObject(cpu, "cores", 1);
+                 add_unsigned_json(time, "uptime", monotonic_ms()) &&
+                 (!now || add_unsigned_json(time, "current_datetime", now)) &&
+                 add_unsigned_json(memory, "ram_free", esp_get_free_heap_size()) &&
+                 add_unsigned_json(cpu, "cores", 1);
     char *payload = valid ? cJSON_PrintUnformatted(state) : NULL;
-    if (payload) (void)publish(TOPIC_STATE, payload);
+    if (payload == NULL) {
+        ESP_LOGW(TAG, "Could not encode state report");
+    } else if (publish(TOPIC_STATE, payload) < 0) {
+        ESP_LOGW(TAG, "Could not publish state report");
+    }
     free(payload);
     cJSON_Delete(state);
 }
