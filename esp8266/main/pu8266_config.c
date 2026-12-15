@@ -156,6 +156,29 @@ static bool output_pin(int pin)
     }
 }
 
+static bool retain_config_strings(relay_config_t *config)
+{
+    const char **fields[] = {
+        &config->ssid, &config->password, &config->token, &config->tag, &config->broker,
+    };
+    size_t lengths[sizeof(fields) / sizeof(*fields)];
+    size_t total = 0;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i) {
+        lengths[i] = strlen(*fields[i]) + 1;
+        total += lengths[i];
+    }
+    config->strings = malloc(total);
+    if (config->strings == NULL) return false;
+
+    char *cursor = config->strings;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i) {
+        memcpy(cursor, *fields[i], lengths[i]);
+        *fields[i] = cursor;
+        cursor += lengths[i];
+    }
+    return true;
+}
+
 bool relay_config_parse(const char *text, size_t length, relay_config_t *result)
 {
     memset(result, 0, sizeof(*result));
@@ -163,7 +186,6 @@ bool relay_config_parse(const char *text, size_t length, relay_config_t *result)
     if (!values) {
         return false;
     }
-    result->values = values;
     const char *domain, *scheme;
     int hz, ping;
     if (!get_string(values, "PU_DOMAIN", NULL, 128, &domain) ||
@@ -199,16 +221,26 @@ bool relay_config_parse(const char *text, size_t length, relay_config_t *result)
     }
     result->pwm_hz = (unsigned)hz;
     snprintf(result->origin, sizeof(result->origin), "%s://%s", scheme, domain);
+    const cJSON *minimum = cJSON_GetObjectItemCaseSensitive(values, "PU_MIN_LOG_LEVEL");
+    if (cJSON_IsString(minimum) && strlen(minimum->valuestring) < sizeof(result->log_minimum)) {
+        strcpy(result->log_minimum, minimum->valuestring);
+    }
+    result->log_limit = INT64_MAX;
+    (void)pu_json_int64(cJSON_GetObjectItemCaseSensitive(values, "PU_MAX_LOG_LENGTH"),
+                        &result->log_limit);
+    if (!retain_config_strings(result)) goto invalid;
+    cJSON_Delete(values);
     return true;
 
 invalid:
+    cJSON_Delete(values);
     relay_config_free(result);
     return false;
 }
 
 void relay_config_free(relay_config_t *config)
 {
-    cJSON_Delete(config->values);
+    free(config->strings);
     memset(config, 0, sizeof(*config));
 }
 
@@ -232,6 +264,7 @@ static size_t read_blob(nvs_handle storage, const char *key, char *buffer, size_
 
 esp_err_t relay_config_load(relay_config_t *config)
 {
+    memset(config, 0, sizeof(*config));
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) return err;
     nvs_handle storage;
@@ -270,7 +303,7 @@ esp_err_t relay_config_load(relay_config_t *config)
         uint32_t target = 0;
         if (length > sizeof(target)) memcpy(&target, text, sizeof(target));
         const esp_partition_t *running = esp_ota_get_running_partition();
-        if (running && target == running->address &&
+        if (length > sizeof(target) && running && target == running->address &&
             relay_config_parse(text + sizeof(target), length - sizeof(target), config)) {
             err = nvs_set_blob(storage, "env", text + sizeof(target), length - sizeof(target));
             if (err == ESP_OK) err = nvs_erase_key(storage, "update");
@@ -289,6 +322,7 @@ esp_err_t relay_config_load(relay_config_t *config)
 finish:
     free(text);
     nvs_close(storage);
+    if (err != ESP_OK) relay_config_free(config);
     return err;
 }
 
@@ -309,16 +343,16 @@ esp_err_t relay_config_save(const char *text, size_t length)
     return length > PU8266_ENV_LIMIT ? ESP_ERR_INVALID_SIZE : save("env", text, length);
 }
 
-esp_err_t relay_config_stage(const char *text, size_t length, uint32_t app_address)
+esp_err_t relay_config_stage(char *blob, size_t length, uint32_t app_address)
 {
     if (length > PU8266_ENV_LIMIT) return ESP_ERR_INVALID_SIZE;
-    char *blob = malloc(length + sizeof(app_address));
-    if (blob == NULL) return ESP_ERR_NO_MEM;
     memcpy(blob, &app_address, sizeof(app_address));
-    memcpy(blob + sizeof(app_address), text, length);
-    esp_err_t err = save("update", blob, length + sizeof(app_address));
-    free(blob);
-    return err;
+    return save("update", blob, length + sizeof(app_address));
+}
+
+static bool is_tag_assignment(const char *line)
+{
+    return strncmp(line, "PU_TAG_VERSION=", sizeof("PU_TAG_VERSION=") - 1) == 0;
 }
 
 char *relay_config_keep_tag(const char *text, const char *tag, size_t *length)
@@ -327,22 +361,32 @@ char *relay_config_keep_tag(const char *text, const char *tag, size_t *length)
     char *quoted = value ? cJSON_PrintUnformatted(value) : NULL;
     cJSON_Delete(value);
     if (quoted == NULL) return NULL;
-    char *result = malloc(PU8266_ENV_LIMIT + 1);
+    size_t capacity = strlen(TAG_KEY) + strlen(quoted) + sizeof("=\n");
+    for (const char *line = text; *line;) {
+        size_t count = strcspn(line, "\n");
+        if (!is_tag_assignment(line)) capacity += count + 1;
+        line += count + (line[count] == '\n' ? 1 : 0);
+    }
+    if (capacity > PU8266_ENV_LIMIT + 1) {
+        cJSON_free(quoted);
+        return NULL;
+    }
+    char *result = malloc(capacity);
     if (result == NULL) {
-        free(quoted);
+        cJSON_free(quoted);
         return NULL;
     }
 
-    int n = snprintf(result, PU8266_ENV_LIMIT + 1, "%s=%s\n", TAG_KEY, quoted);
-    free(quoted);
+    int n = snprintf(result, capacity, "%s=%s\n", TAG_KEY, quoted);
+    cJSON_free(quoted);
+    if (n < 0 || (size_t)n >= capacity) {
+        free(result);
+        return NULL;
+    }
     size_t output = (size_t)n;
     for (const char *line = text; *line;) {
         size_t count = strcspn(line, "\n");
-        if (strncmp(line, "PU_TAG_VERSION=", sizeof("PU_TAG_VERSION=") - 1) != 0) {
-            if (count + 1 > PU8266_ENV_LIMIT - output) {
-                free(result);
-                return NULL;
-            }
+        if (!is_tag_assignment(line)) {
             memcpy(result + output, line, count);
             output += count;
             result[output++] = '\n';

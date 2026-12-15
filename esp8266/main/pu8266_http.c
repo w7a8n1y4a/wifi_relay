@@ -121,7 +121,7 @@ static esp_http_client_handle_t open_http(const relay_config_t *config,
 }
 
 esp_err_t relay_http_get(const relay_config_t *config, const char *resource,
-                         const char *accept, size_t limit, char **out,
+                         const char *accept, size_t limit, size_t prefix_bytes, char **out,
                          size_t *out_length)
 {
     *out = NULL;
@@ -139,7 +139,7 @@ esp_err_t relay_http_get(const relay_config_t *config, const char *resource,
         return ESP_ERR_INVALID_RESPONSE;
     }
     size_t capacity = length > 0 ? (size_t)length : limit;
-    char *text = malloc(capacity + 1);
+    char *text = malloc(prefix_bytes + capacity + 1);
     if (text == NULL) {
         http_close(client);
         return ESP_ERR_NO_MEM;
@@ -147,17 +147,18 @@ esp_err_t relay_http_get(const relay_config_t *config, const char *resource,
     size_t used = 0;
     int count = 0;
     do {
-        count = esp_http_client_read(client, text + used, capacity + 1 - used);
+        count = esp_http_client_read(client, text + prefix_bytes + used, capacity + 1 - used);
         if (count <= 0) break;
         used += (size_t)count;
     } while (used <= capacity);
+    bool complete = esp_http_client_is_complete_data_received(client);
     http_close(client);
     if (count < 0 || used == 0 || used > capacity ||
-        (length > 0 && used != (size_t)length)) {
+        (length > 0 && used != (size_t)length) || !complete) {
         free(text);
         return ESP_ERR_INVALID_RESPONSE;
     }
-    text[used] = 0;
+    text[prefix_bytes + used] = 0;
     *out_length = used;
     *out = text;
     return ESP_OK;

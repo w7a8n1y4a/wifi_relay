@@ -41,6 +41,7 @@
 #define MQTT_RETRY_MS 3000
 #define MQTT_CONNECT_TIMEOUT_MS 12000
 #define TOPIC_REFRESH_RETRY_MS 30000
+#define TOPIC_REFRESH_MAX_RETRY_MS 300000
 #define MIN_VALID_EPOCH UINT64_C(1577836800000)
 
 typedef enum {
@@ -86,7 +87,7 @@ static SemaphoreHandle_t relay_lock;
 static relay_config_t settings;
 static relay_hardware_t relay_hardware;
 static bool shutdown_relay;
-static bool relay_is_off;
+static bool relay_shutdown_complete;
 static char status_json[RELAY_STATUS_MAX_BYTES] = "null";
 static topic_entry_t topics[TOPIC_COUNT];
 static esp_mqtt_client_handle_t mqtt;
@@ -120,12 +121,17 @@ static bool broker_attached(void)
            (IP_READY | BROKER_CONNECTED);
 }
 
-static int publish(topic_t topic, const char *payload)
+static bool broker_ready(void)
 {
     EventBits_t bits = xEventGroupGetBits(connection_events);
+    return (bits & (IP_READY | BROKER_READY | BROKER_DISCONNECTED)) ==
+           (IP_READY | BROKER_READY);
+}
+
+static int publish(topic_t topic, const char *payload)
+{
     if (!subscriptions_ready || mqtt == NULL || !topics[topic].address[0] ||
-        (bits & (IP_READY | BROKER_READY | BROKER_DISCONNECTED)) !=
-            (IP_READY | BROKER_READY)) return -1;
+        !broker_ready()) return -1;
     return esp_mqtt_client_publish(mqtt, topics[topic].address, payload, 0,
                                    topics[topic].qos, false);
 }
@@ -143,10 +149,7 @@ static void flush_logs(void)
 
 static void apply_log_settings(void)
 {
-    const cJSON *minimum = cJSON_GetObjectItemCaseSensitive(settings.values, "PU_MIN_LOG_LEVEL");
-    int64_t limit = INT64_MAX;
-    (void)pu_json_int64(cJSON_GetObjectItemCaseSensitive(settings.values, "PU_MAX_LOG_LENGTH"), &limit);
-    relay_log_configure(cJSON_IsString(minimum) ? minimum->valuestring : NULL, limit);
+    relay_log_configure(settings.log_minimum, settings.log_limit);
 }
 
 static void configure_output(const relay_config_t *config)
@@ -188,6 +191,7 @@ static void relay_loop(void *unused)
     relay_state_t state = {0};
     relay_hardware_t active = {.pin = -1};
     bool have_pwm = false;
+    bool shutdown_confirmed = false;
     uint32_t last_duty = UINT32_MAX;
 
     for (;;) {
@@ -196,6 +200,7 @@ static void relay_loop(void *unused)
         bool stopping = shutdown_relay;
         xSemaphoreGive(relay_lock);
 
+        bool status_changed = false;
         if (active.pin != hardware.pin || active.active_low != hardware.active_low ||
             active.frequency != hardware.frequency) {
             if (have_pwm) {
@@ -205,20 +210,29 @@ static void relay_loop(void *unused)
             active = hardware;
             have_pwm = pwm_prepare(hardware);
             state = (relay_state_t){0};
+            status_changed = true;
             last_duty = UINT32_MAX;
             if (!have_pwm) relay_log(RELAY_LOG_ERROR, TAG, "Relay PWM initialization failed; output inactive");
         }
 
         message_t *message = NULL;
-        if (xQueueReceive(relay_commands, &message, 1) == pdTRUE) {
-            if (have_pwm && !stopping && broker_attached() &&
-                !relay_receive(&state, message->data, message->length, hardware.timers,
-                               monotonic_ms(), epoch_ms())) {
-                relay_log(RELAY_LOG_WARNING, TAG, "Rejected relay command");
+        if (!broker_ready()) {
+            vTaskDelay(1);
+        } else if (xQueueReceive(relay_commands, &message, 1) == pdTRUE) {
+            if (have_pwm && !stopping && broker_ready()) {
+                if (relay_receive(&state, message->data, message->length, hardware.timers,
+                                  monotonic_ms(), epoch_ms())) {
+                    status_changed = true;
+                } else {
+                    relay_log(RELAY_LOG_WARNING, TAG, "Rejected relay command");
+                }
             }
             free(message);
         }
-        relay_poll(&state, hardware.timers, monotonic_ms(), epoch_ms());
+        if (state.action != RELAY_ACTION_NONE) {
+            uint64_t epoch = state.action == RELAY_ACTION_TIMER_PENDING ? epoch_ms() : 0;
+            relay_poll(&state, hardware.timers, monotonic_ms(), epoch);
+        }
         if (stopping) state.duty = 0;
         if (have_pwm && state.duty != last_duty) {
             if (!pwm_apply(hardware, state.duty)) {
@@ -230,10 +244,11 @@ static void relay_loop(void *unused)
             last_duty = state.duty;
         }
         char json[RELAY_STATUS_MAX_BYTES];
-        if (relay_status(&state, json, sizeof(json))) {
+        bool status_ready = status_changed && relay_status(&state, json, sizeof(json));
+        if (status_ready || (stopping && !shutdown_confirmed)) {
             xSemaphoreTake(relay_lock, portMAX_DELAY);
-            strcpy(status_json, json);
-            relay_is_off = state.duty == 0;
+            if (status_ready) strcpy(status_json, json);
+            if (stopping) relay_shutdown_complete = shutdown_confirmed = true;
             xSemaphoreGive(relay_lock);
         }
     }
@@ -249,7 +264,7 @@ static void restart(const char *reason)
     while (monotonic_ms() < deadline) {
         vTaskDelay(1);
         xSemaphoreTake(relay_lock, portMAX_DELAY);
-        bool off = relay_is_off;
+        bool off = relay_shutdown_complete;
         xSemaphoreGive(relay_lock);
         if (off) break;
     }
@@ -383,32 +398,30 @@ static bool topics_apply(const char *yaml, size_t length)
 {
     cJSON *map = pu_topics_parse(yaml, length);
     if (!map) return false;
-    topic_entry_t *candidate = calloc(TOPIC_COUNT, sizeof(*candidate));
-    if (!candidate) {
-        cJSON_Delete(map);
-        return false;
-    }
-    bool valid = true;
+    struct {
+        const char *address;
+        int qos;
+    } candidate[TOPIC_COUNT];
     for (topic_t i = TOPIC_RELAY; i < TOPIC_COUNT; ++i) {
         cJSON *section = cJSON_GetObjectItemCaseSensitive(map, i <= TOPIC_RESET ? "input" : "output");
         cJSON *entry = cJSON_GetObjectItemCaseSensitive(section, names[i]);
         cJSON *address = cJSON_GetObjectItemCaseSensitive(entry, "topic");
         cJSON *qos = cJSON_GetObjectItemCaseSensitive(entry, "qos");
-        if (cJSON_IsString(address) && strlen(address->valuestring) < sizeof(candidate[i].address)) {
-            strcpy(candidate[i].address, address->valuestring);
-            candidate[i].qos = cJSON_IsNumber(qos) ? qos->valueint : 0;
-        } else {
-            valid = false;
-            break;
+        if (!cJSON_IsString(address) || strlen(address->valuestring) >= sizeof(topics[i].address)) {
+            cJSON_Delete(map);
+            return false;
         }
+        candidate[i].address = address->valuestring;
+        candidate[i].qos = cJSON_IsNumber(qos) ? qos->valueint : 0;
     }
-    if (valid) {
-        memcpy(topics, candidate, sizeof(topics));
-        have_topics = true;
+    /* Fetching runs with MQTT stopped. Keep the old map until all entries validate. */
+    for (topic_t i = TOPIC_RELAY; i < TOPIC_COUNT; ++i) {
+        strcpy(topics[i].address, candidate[i].address);
+        topics[i].qos = candidate[i].qos;
     }
-    free(candidate);
     cJSON_Delete(map);
-    return valid;
+    have_topics = true;
+    return true;
 }
 
 static bool topics_fetch(void)
@@ -417,7 +430,7 @@ static bool topics_fetch(void)
     size_t length = 0;
     relay_log(RELAY_LOG_DEBUG, "rest", "Downloading io_topics.yml from Pepeunit");
     esp_err_t err = relay_http_get(&settings, "topics", "application/yaml",
-                                   PU8266_TOPICS_LIMIT, &yaml, &length);
+                                   PU8266_TOPICS_LIMIT, 0, &yaml, &length);
     bool refreshed = err == ESP_OK && topics_apply(yaml, length);
     free(yaml);
     if (refreshed) {
@@ -579,7 +592,7 @@ static bool settings_refresh(void)
     size_t length;
     relay_config_t next = {0};
     esp_err_t err = relay_http_get(&settings, "env", "text/plain", PU8266_ENV_LIMIT,
-                                   &dotenv, &length);
+                                   0, &dotenv, &length);
     if (err != ESP_OK) {
         relay_log(RELAY_LOG_WARNING, TAG, "Could not download Unit environment: %s", esp_err_to_name(err));
         return false;
@@ -628,11 +641,13 @@ static bool settings_refresh(void)
     settings = next;
     apply_log_settings();
     if (transport_changed) {
-        char *small = realloc(retagged, length + 1);
-        pending_dotenv = small ? small : retagged;
+        pending_dotenv = retagged;
         pending_length = length;
         pending_until = monotonic_ms() + 45000;
-        if (identity_changed) have_topics = false;
+        if (identity_changed) {
+            have_topics = false;
+            reload_topics = true;
+        }
         relay_log(RELAY_LOG_INFO, TAG, "New Unit environment will be saved after MQTT reconnects");
     } else {
         free(retagged);
@@ -709,10 +724,11 @@ static bool update(cJSON *command)
     char *dotenv = NULL;
     size_t length = 0;
     relay_config_t next = {0};
-    err = relay_http_get(&settings, "env", "text/plain", PU8266_ENV_LIMIT, &dotenv, &length);
+    err = relay_http_get(&settings, "env", "text/plain", PU8266_ENV_LIMIT,
+                         sizeof(uint32_t), &dotenv, &length);
     if (err != ESP_OK) {
         relay_log(RELAY_LOG_WARNING, "ota", "Could not download the selected environment: %s", esp_err_to_name(err));
-    } else if (!relay_config_parse(dotenv, length, &next) ||
+    } else if (!relay_config_parse(dotenv + sizeof(uint32_t), length, &next) ||
                strcmp(settings.uuid, next.uuid) != 0 ||
                strcmp(next.tag, version->valuestring) != 0) {
         relay_log(RELAY_LOG_WARNING, "ota", "Environment does not match the Unit and requested tag");
@@ -838,6 +854,7 @@ void app_main(void)
 
     uint64_t wifi_attempt = 0, broker_attempt = 0, topics_attempt = 0;
     uint64_t broker_started = 0, next_state = 0, next_output = 0;
+    uint32_t topic_retry_ms = TOPIC_REFRESH_RETRY_MS;
     bool sntp_started = false, had_ip = false, waiting_for_clock = false;
     bool current_topics = false, mqtt_failed = false;
     for (;;) {
@@ -846,6 +863,7 @@ void app_main(void)
             reload_topics = false;
             current_topics = false;
             broker_attempt = topics_attempt = now;
+            topic_retry_ms = TOPIC_REFRESH_RETRY_MS;
         }
         if (pending_dotenv != NULL && now >= pending_until) {
             restore_settings();
@@ -906,8 +924,14 @@ void app_main(void)
             if (mqtt == NULL && now >= broker_attempt && !waiting) {
                 if ((!current_topics || !have_topics) && now >= topics_attempt) {
                     current_topics = topics_fetch();
+                    if (current_topics) topic_retry_ms = TOPIC_REFRESH_RETRY_MS;
                     topics_attempt = monotonic_ms() +
-                        (have_topics ? TOPIC_REFRESH_RETRY_MS : WIFI_RETRY_MS);
+                        (have_topics ? topic_retry_ms : WIFI_RETRY_MS);
+                    if (!current_topics && have_topics) {
+                        uint32_t next = topic_retry_ms * 2;
+                        topic_retry_ms = next < TOPIC_REFRESH_MAX_RETRY_MS
+                            ? next : TOPIC_REFRESH_MAX_RETRY_MS;
+                    }
                 }
                 if (have_topics && (xEventGroupGetBits(connection_events) & IP_READY) &&
                     mqtt_start()) {

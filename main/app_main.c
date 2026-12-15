@@ -22,6 +22,7 @@
 #define PWM_TIMER LEDC_TIMER_0
 #define PWM_CHANNEL LEDC_CHANNEL_0
 #define MIN_SYNCED_EPOCH_MS UINT64_C(1577836800000)
+#define RELAY_NETWORK_PROBE_MS UINT64_C(250)
 
 static const char *TAG = "wifi_relay";
 
@@ -79,6 +80,7 @@ typedef struct {
     pu_client_t *client;
     QueueHandle_t commands;
     QueueHandle_t reports;
+    TaskHandle_t controller_task;
     atomic_bool settings_changed;
     relay_boot_options_t boot;
 } relay_app_t;
@@ -118,6 +120,8 @@ static void on_input(pu_client_t *client, const char *key, const char *topic,
     memcpy(message.bytes, payload, length);
     if (xQueueSend(app->commands, &message, 0) != pdPASS) {
         relay_log(client, PU_LOG_WARNING, "Relay command queue full");
+    } else {
+        xTaskNotifyGive(app->controller_task);
     }
 }
 
@@ -128,6 +132,7 @@ static void on_config_reloaded(pu_client_t *client, bool env, bool topics, void 
     relay_app_t *app = context;
     if (env) {
         atomic_store(&app->settings_changed, true);
+        xTaskNotifyGive(app->controller_task);
     }
 }
 
@@ -286,10 +291,18 @@ static esp_err_t add_flash_state(pu_client_t *client, cJSON *state, void *contex
     return ESP_OK;
 }
 
+static uint64_t wait_until(uint64_t maximum, uint64_t now, uint64_t deadline)
+{
+    const uint64_t remaining = deadline > now ? deadline - now : 0;
+    return remaining < maximum ? remaining : maximum;
+}
+
 static void run_relay(relay_app_t *app)
 {
     relay_settings_t current = {.gpio = -1};
     relay_state_t state = {0};
+    queued_status_t report = {0};
+    bool report_dirty = true;
     uint64_t next_report = 0;
     bool connected_before = false;
     uint32_t applied = 0;
@@ -332,14 +345,22 @@ static void run_relay(relay_app_t *app)
         }
 
         queued_command_t message;
-        bool received = xQueueReceive(app->commands, &message, pdMS_TO_TICKS(5)) == pdPASS;
+        const bool received = xQueueReceive(app->commands, &message, 0) == pdPASS;
         uint64_t now = (uint64_t)esp_timer_get_time() / 1000;
-        int64_t sdk_epoch = pu_client_epoch_ms(app->client);
-        uint64_t epoch = sdk_epoch >= (int64_t)MIN_SYNCED_EPOCH_MS ? (uint64_t)sdk_epoch : 0;
+        uint64_t epoch = 0;
+        if (received || state.action == RELAY_ACTION_TIMER_PENDING) {
+            const int64_t sdk_epoch = pu_client_epoch_ms(app->client);
+            if (sdk_epoch >= (int64_t)MIN_SYNCED_EPOCH_MS) {
+                epoch = (uint64_t)sdk_epoch;
+            }
+        }
         relay_poll(&state, current.timers_enabled, now, epoch);
-        if (received && current.gpio >= 0 &&
-            !relay_receive(&state, message.bytes, message.len, current.timers_enabled, now, epoch)) {
-            relay_log(app->client, PU_LOG_WARNING, "Rejected invalid or disabled relay command");
+        if (received && current.gpio >= 0) {
+            if (relay_receive(&state, message.bytes, message.len, current.timers_enabled, now, epoch)) {
+                report_dirty = true;
+            } else {
+                relay_log(app->client, PU_LOG_WARNING, "Rejected invalid or disabled relay command");
+            }
         }
         if (current.gpio >= 0 && state.duty != applied) {
             esp_err_t err = set_output(&current, state.duty);
@@ -356,13 +377,37 @@ static void run_relay(relay_app_t *app)
 
         bool connected = pu_client_is_connected(app->client);
         if (connected && (!connected_before || now >= next_report)) {
-            queued_status_t report = {.controller_ready = current.gpio >= 0};
-            if (relay_status(&state, report.text, sizeof(report.text))) {
+            if (report_dirty) {
+                report_dirty = !relay_status(&state, report.text, sizeof(report.text));
+            }
+            if (!report_dirty) {
+                report.controller_ready = current.gpio >= 0;
                 xQueueOverwrite(app->reports, &report);
             }
             next_report = now + RELAY_REPORT_INTERVAL_MS;
         }
         connected_before = connected;
+
+        if (received) {
+            continue;
+        }
+
+        // Commands and configuration changes wake this task. Probe the SDK's
+        // connection state and possible clock adjustments on the fallback timer.
+        uint64_t wait = RELAY_NETWORK_PROBE_MS;
+        if (connected) {
+            wait = wait_until(wait, now, next_report);
+        }
+        if (state.action == RELAY_ACTION_DURATION || state.action == RELAY_ACTION_TIMER_ACTIVE) {
+            wait = wait_until(wait, now, state.activated_ms + state.last.duration_ms);
+        } else if (state.action == RELAY_ACTION_TIMER_PENDING && epoch != 0) {
+            wait = wait_until(wait, epoch, state.last.start_epoch_ms);
+        }
+        const uint64_t elapsed = (uint64_t)esp_timer_get_time() / 1000 - now;
+        if (elapsed < wait) {
+            const TickType_t ticks = pdMS_TO_TICKS(wait - elapsed);
+            ulTaskNotifyTake(pdTRUE, ticks > 0 ? ticks : 1);
+        }
     }
 }
 
@@ -392,6 +437,7 @@ void app_main(void)
         }
         return;
     }
+    app.controller_task = xTaskGetCurrentTaskHandle();
     atomic_init(&app.settings_changed, true);
     pu_client_config_t config = PU_CLIENT_CONFIG_DEFAULT();
     config.nvs_partition = RELAY_NVS_PARTITION;

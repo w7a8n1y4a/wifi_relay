@@ -61,19 +61,20 @@ esp_err_t relay_provision(relay_boot_options_t *options)
     if (err != ESP_OK) {
         return err;
     }
-    char *text = malloc(RELAY_ENV_MAX_BYTES);
-    if (!text) {
-        nvs_close(storage);
-        return ESP_ERR_NO_MEM;
-    }
-
+    char *text = NULL;
     uint8_t imported_hash[32];
     size_t hash_size = sizeof(imported_hash);
-    size_t length = RELAY_ENV_MAX_BYTES;
+    size_t length = 0;
     bool already_imported = nvs_get_blob(storage, "staged_hash", imported_hash, &hash_size) == ESP_OK
         && hash_size == sizeof(imported_hash)
         && memcmp(hash, imported_hash, sizeof(hash)) == 0;
     if (!already_imported) {
+        text = malloc(RELAY_ENV_MAX_BYTES);
+        if (!text) {
+            err = ESP_ERR_NO_MEM;
+            goto done;
+        }
+        length = RELAY_ENV_MAX_BYTES;
         err = esp_partition_read(partition, 0, text, length);
         if (err != ESP_OK) {
             goto done;
@@ -87,16 +88,29 @@ esp_err_t relay_provision(relay_boot_options_t *options)
             if (err != ESP_OK) {
                 goto done;
             }
+        } else {
+            free(text);
+            text = NULL;
         }
     }
-    length = RELAY_ENV_MAX_BYTES;
-    err = nvs_get_blob(storage, RELAY_ENV_KEY, text, &length);
-    if (err != ESP_OK) {
-        goto done;
-    }
-    if (length == 0) {
-        err = ESP_ERR_INVALID_SIZE;
-        goto done;
+    if (!text) {
+        err = nvs_get_blob(storage, RELAY_ENV_KEY, NULL, &length);
+        if (err != ESP_OK) {
+            goto done;
+        }
+        if (length == 0 || length > RELAY_ENV_MAX_BYTES) {
+            err = ESP_ERR_INVALID_SIZE;
+            goto done;
+        }
+        text = malloc(length);
+        if (!text) {
+            err = ESP_ERR_NO_MEM;
+            goto done;
+        }
+        err = nvs_get_blob(storage, RELAY_ENV_KEY, text, &length);
+        if (err != ESP_OK) {
+            goto done;
+        }
     }
     options->allow_http = dotenv_equals(text, length, "PU_HTTP_TYPE", "http");
     options->mqtt_tls = dotenv_equals(text, length, "PU_MQTT_PORT", "8883");
