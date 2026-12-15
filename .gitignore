@@ -6,3 +6,8 @@
 /esp8266/build/
 /esp8266/sdkconfig
 /esp8266/sdkconfig.old
+*.bin
+*.elf
+*.o
+*.a
+*.mpy
