@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include <stdbool.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/time.h>
 
 #include "driver/gpio.h"
 #include "driver/pwm.h"
 #include "driver/rtc.h"
 #include "esp_event.h"
-#include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -29,6 +26,7 @@
 #include "pu8266_http.h"
 #include "pu_documents.h"
 #include "relay_command.h"
+#include "relay_log.h"
 #include "spi_flash.h"
 #include "tcpip_adapter.h"
 
@@ -38,8 +36,10 @@
 #define BROKER_READY BIT3
 #define BROKER_ERROR BIT4
 #define OTA_COMMAND_MAX 4096
-#define LOG_CAPACITY 8
-#define LOG_BYTES 112
+#define WIFI_RETRY_MS 5000
+#define MQTT_RETRY_MS 3000
+#define MQTT_CONNECT_TIMEOUT_MS 12000
+#define TOPIC_REFRESH_RETRY_MS 30000
 #define MIN_VALID_EPOCH UINT64_C(1577836800000)
 
 typedef enum {
@@ -74,21 +74,6 @@ typedef struct {
     bool timers;
 } relay_hardware_t;
 
-typedef enum {
-    LOG_DEBUG,
-    LOG_INFO,
-    LOG_WARNING,
-    LOG_ERROR,
-    LOG_CRITICAL,
-} relay_log_level_t;
-
-typedef struct {
-    char text[LOG_BYTES];
-    relay_log_level_t level;
-} relay_log_t;
-
-static const char *const log_level_names[] = {"Debug", "Info", "Warning", "Error", "Critical"};
-
 static const char *const names[] = {
     "relay_command", "update", "env_update", "io_topics_update",
     "log_sync", "reset", "last_command", "state", "log",
@@ -107,8 +92,8 @@ static esp_mqtt_client_handle_t mqtt;
 static bool subscriptions_ready;
 static bool have_topics;
 static message_t *fragment;
-static relay_log_t logs[LOG_CAPACITY];
-static unsigned log_count, log_next, log_pending;
+static bool reload_topics;
+static bool rest_topics_failed;
 static char *pending_dotenv;
 static size_t pending_length;
 static uint64_t pending_until;
@@ -127,6 +112,13 @@ static uint64_t epoch_ms(void)
     return millis >= MIN_VALID_EPOCH ? millis : 0;
 }
 
+static bool broker_attached(void)
+{
+    EventBits_t bits = xEventGroupGetBits(connection_events);
+    return (bits & (IP_READY | BROKER_CONNECTED | BROKER_DISCONNECTED)) ==
+           (IP_READY | BROKER_CONNECTED);
+}
+
 static int publish(topic_t topic, const char *payload)
 {
     EventBits_t bits = xEventGroupGetBits(connection_events);
@@ -137,66 +129,23 @@ static int publish(topic_t topic, const char *payload)
                                    topics[topic].qos, false);
 }
 
-static bool logs_publish(unsigned count)
+static int publish_logs(const char *payload)
 {
-    if (!count) return true;
-    if (!subscriptions_ready) return false;
-    cJSON *batch = cJSON_CreateArray();
-    if (!batch) return false;
-    for (unsigned i = 0; i < count; ++i) {
-        unsigned index = (log_next + LOG_CAPACITY - count + i) % LOG_CAPACITY;
-        const relay_log_t *log = &logs[index];
-        cJSON *entry = cJSON_CreateObject();
-        if (!entry || !cJSON_AddStringToObject(entry, "level", log_level_names[log->level]) ||
-            !cJSON_AddStringToObject(entry, "text", log->text)) {
-            cJSON_Delete(entry);
-            cJSON_Delete(batch);
-            return false;
-        }
-        cJSON_AddItemToArray(batch, entry);
-    }
-    char *json = cJSON_PrintUnformatted(batch);
-    bool sent = json && publish(TOPIC_LOG, json) >= 0;
-    free(json);
-    cJSON_Delete(batch);
-    return sent;
+    return publish(TOPIC_LOG, payload);
 }
 
-static void log_push(relay_log_level_t level, const char *format, ...)
+static void flush_logs(void)
+{
+    relay_log_console();
+    relay_log_publish(false, subscriptions_ready ? publish_logs : NULL, NULL);
+}
+
+static void apply_log_settings(void)
 {
     const cJSON *minimum = cJSON_GetObjectItemCaseSensitive(settings.values, "PU_MIN_LOG_LEVEL");
-    if (cJSON_IsString(minimum)) {
-        for (unsigned i = 0; i < sizeof(log_level_names) / sizeof(*log_level_names); ++i) {
-            if (strcasecmp(minimum->valuestring, log_level_names[i]) == 0 && (unsigned)level < i) {
-                return;
-            }
-        }
-    }
-
-    relay_log_t *entry = &logs[log_next];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(entry->text, sizeof(entry->text), format, args);
-    va_end(args);
-    static const esp_log_level_t uart_levels[] = {
-        ESP_LOG_DEBUG, ESP_LOG_INFO, ESP_LOG_WARN, ESP_LOG_ERROR, ESP_LOG_ERROR,
-    };
-    esp_log_write(uart_levels[level], TAG, "%s", entry->text);
-
-    int64_t limit = LOG_CAPACITY;
+    int64_t limit = INT64_MAX;
     (void)pu_json_int64(cJSON_GetObjectItemCaseSensitive(settings.values, "PU_MAX_LOG_LENGTH"), &limit);
-    if (limit > LOG_CAPACITY) limit = LOG_CAPACITY;
-    entry->level = level;
-    log_next = (log_next + 1) % LOG_CAPACITY;
-    if (limit <= 0) {
-        (void)logs_publish(1);
-        log_count = log_pending = 0;
-        return;
-    }
-    log_count = log_count >= (unsigned)limit ? (unsigned)limit : log_count + 1;
-    if (log_pending < log_count) ++log_pending;
-    if (log_pending > log_count) log_pending = log_count;
-    if (logs_publish(log_pending)) log_pending = 0;
+    relay_log_configure(cJSON_IsString(minimum) ? minimum->valuestring : NULL, limit);
 }
 
 static void configure_output(const relay_config_t *config)
@@ -256,15 +205,15 @@ static void relay_loop(void *unused)
             have_pwm = pwm_prepare(hardware);
             state = (relay_state_t){0};
             last_duty = UINT32_MAX;
-            if (!have_pwm) ESP_LOGE(TAG, "Relay PWM initialization failed; output inactive");
+            if (!have_pwm) relay_log(RELAY_LOG_ERROR, TAG, "Relay PWM initialization failed; output inactive");
         }
 
         message_t *message = NULL;
         if (xQueueReceive(relay_commands, &message, 1) == pdTRUE) {
-            if (have_pwm && !stopping &&
+            if (have_pwm && !stopping && broker_attached() &&
                 !relay_receive(&state, message->data, message->length, hardware.timers,
                                monotonic_ms(), epoch_ms())) {
-                ESP_LOGW(TAG, "Rejected relay command");
+                relay_log(RELAY_LOG_WARNING, TAG, "Rejected relay command");
             }
             free(message);
         }
@@ -272,7 +221,7 @@ static void relay_loop(void *unused)
         if (stopping) state.duty = 0;
         if (have_pwm && state.duty != last_duty) {
             if (!pwm_apply(hardware, state.duty)) {
-                ESP_LOGE(TAG, "Relay PWM write failed; output inactive");
+                relay_log(RELAY_LOG_ERROR, TAG, "Relay PWM write failed; output inactive");
                 (void)pwm_apply(hardware, 0);
                 state.duty = 0;
                 state.action = RELAY_ACTION_NONE;
@@ -289,7 +238,7 @@ static void relay_loop(void *unused)
     }
 }
 
-static void restart(void)
+static void restart(const char *reason)
 {
     xSemaphoreTake(relay_lock, portMAX_DELAY);
     shutdown_relay = true;
@@ -303,6 +252,8 @@ static void restart(void)
         xSemaphoreGive(relay_lock);
         if (off) break;
     }
+    relay_log(RELAY_LOG_CRITICAL, TAG, "%s; restarting device", reason);
+    flush_logs();
     esp_restart();
 }
 
@@ -328,6 +279,23 @@ static esp_err_t wifi_configure(const relay_config_t *config)
     return esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi);
 }
 
+static esp_err_t start_wifi(void)
+{
+    tcpip_adapter_init();
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t err;
+    if ((err = esp_event_loop_create_default()) != ESP_OK ||
+        (err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL)) != ESP_OK ||
+        (err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL)) != ESP_OK ||
+        (err = esp_wifi_init(&init)) != ESP_OK ||
+        (err = esp_wifi_set_storage(WIFI_STORAGE_RAM)) != ESP_OK ||
+        (err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK ||
+        (err = wifi_configure(&settings)) != ESP_OK) {
+        return err;
+    }
+    return esp_wifi_start();
+}
+
 static esp_err_t mqtt_event(esp_mqtt_event_handle_t event)
 {
     if (event->event_id == MQTT_EVENT_CONNECTED) {
@@ -344,14 +312,14 @@ static esp_err_t mqtt_event(esp_mqtt_event_handle_t event)
             free(fragment);
             fragment = NULL;
             if (event->topic == NULL || event->topic_len <= 0) return ESP_OK;
-            EventBits_t bits = xEventGroupGetBits(connection_events);
-            if ((bits & (BROKER_DISCONNECTED | IP_READY | BROKER_CONNECTED)) !=
-                (IP_READY | BROKER_CONNECTED)) return ESP_OK;
+            if (!broker_attached()) return ESP_OK;
 
             for (topic_t i = TOPIC_RELAY; i <= TOPIC_RESET; ++i) {
                 size_t length = strlen(topics[i].address);
                 if (length == (size_t)event->topic_len &&
                     memcmp(event->topic, topics[i].address, length) == 0) {
+                    relay_log(RELAY_LOG_DEBUG, "mqtt", "Input received: %s (%d bytes)",
+                              names[i], event->total_data_len);
                     size_t max = i == TOPIC_UPDATE ? OTA_COMMAND_MAX : RELAY_COMMAND_MAX_BYTES;
                     if (event->total_data_len > 0 && (size_t)event->total_data_len <= max) {
                         fragment = malloc(sizeof(*fragment) + (size_t)event->total_data_len + 1);
@@ -361,7 +329,7 @@ static esp_err_t mqtt_event(esp_mqtt_event_handle_t event)
                             fragment->received = 0;
                         }
                     }
-                    if (!fragment) ESP_LOGW(TAG, "Could not buffer MQTT input %s", names[i]);
+                    if (!fragment) relay_log(RELAY_LOG_WARNING, "mqtt", "Could not buffer MQTT input %s", names[i]);
                     break;
                 }
             }
@@ -382,7 +350,7 @@ static esp_err_t mqtt_event(esp_mqtt_event_handle_t event)
             fragment->data[fragment->length] = 0;
             QueueHandle_t queue = fragment->topic == TOPIC_RELAY ? relay_commands : network_commands;
             if (xQueueSend(queue, &fragment, 0) != pdTRUE) {
-                ESP_LOGW(TAG, "MQTT input queue full: %s", names[fragment->topic]);
+                relay_log(RELAY_LOG_WARNING, "mqtt", "MQTT input queue full: %s", names[fragment->topic]);
                 free(fragment);
             }
             fragment = NULL;
@@ -396,7 +364,7 @@ static void mqtt_stop(void)
     subscriptions_ready = false;
     xEventGroupClearBits(connection_events, BROKER_CONNECTED | BROKER_READY);
     if (mqtt != NULL) {
-        (void)esp_mqtt_client_stop(mqtt);
+        /* The ESP8266 SDK destroy routine stops and joins the task itself. */
         (void)esp_mqtt_client_destroy(mqtt);
         mqtt = NULL;
     }
@@ -405,6 +373,9 @@ static void mqtt_stop(void)
     xQueueReset(subscribe_acks);
     free(fragment);
     fragment = NULL;
+    message_t *message;
+    while (xQueueReceive(network_commands, &message, 0) == pdTRUE) free(message);
+    while (xQueueReceive(relay_commands, &message, 0) == pdTRUE) free(message);
 }
 
 static bool topics_apply(const char *yaml, size_t length)
@@ -443,30 +414,35 @@ static bool topics_fetch(void)
 {
     char *yaml = NULL;
     size_t length = 0;
-    log_push(LOG_DEBUG, "Downloading io_topics.yml from Pepeunit");
+    relay_log(RELAY_LOG_DEBUG, "rest", "Downloading io_topics.yml from Pepeunit");
     esp_err_t err = relay_http_get(&settings, "topics", "application/yaml",
                                    PU8266_TOPICS_LIMIT, &yaml, &length);
     bool refreshed = err == ESP_OK && topics_apply(yaml, length);
     free(yaml);
     if (refreshed) {
-        log_push(LOG_INFO, "Pepeunit REST reachable; io_topics.yml loaded");
+        relay_log(RELAY_LOG_INFO, "rest", "Pepeunit REST reachable; io_topics.yml loaded");
     } else if (err == ESP_OK) {
-        log_push(LOG_WARNING, "Downloaded io_topics.yml is invalid");
+        relay_log(rest_topics_failed ? RELAY_LOG_DEBUG : RELAY_LOG_ERROR,
+                  "rest", "Downloaded io_topics.yml is invalid");
     } else {
-        log_push(LOG_WARNING, "Could not download io_topics.yml: %s", esp_err_to_name(err));
+        relay_log(rest_topics_failed ? RELAY_LOG_DEBUG : RELAY_LOG_ERROR,
+                  "rest", "Could not download io_topics.yml: %s", esp_err_to_name(err));
     }
+    rest_topics_failed = !refreshed;
     return refreshed;
 }
 
 static bool mqtt_start(void)
 {
     bool secure = relay_mqtt_tls(&settings);
-    log_push(LOG_DEBUG, "Starting MQTT connection (%s)", secure ? "TLS" : "TCP");
+    relay_log(RELAY_LOG_DEBUG, "mqtt", "Starting MQTT connection (%s)", secure ? "TLS" : "TCP");
     if (secure && !relay_tls_prepare()) {
-        log_push(LOG_ERROR, "MQTT TLS roots could not be loaded");
+        relay_log(RELAY_LOG_ERROR, "mqtt", "MQTT TLS roots could not be loaded");
         return false;
     }
 
+    xEventGroupClearBits(connection_events, BROKER_CONNECTED | BROKER_DISCONNECTED |
+                        BROKER_READY | BROKER_ERROR);
     esp_mqtt_client_config_t config = {
         .event_handle = mqtt_event,
         .host = settings.broker,
@@ -483,7 +459,7 @@ static bool mqtt_start(void)
     };
     mqtt = esp_mqtt_client_init(&config);
     if (mqtt == NULL || esp_mqtt_client_start(mqtt) != ESP_OK) {
-        log_push(LOG_WARNING, "MQTT client could not start");
+        relay_log(RELAY_LOG_WARNING, "mqtt", "MQTT client could not start");
         mqtt_stop();
         return false;
     }
@@ -496,7 +472,7 @@ static bool subscribe(void)
     for (topic_t i = TOPIC_RELAY; i <= TOPIC_RESET; ++i) {
         subscriptions[i] = esp_mqtt_client_subscribe(mqtt, topics[i].address, topics[i].qos);
         if (subscriptions[i] < 0) {
-            log_push(LOG_WARNING, "MQTT subscribe failed: %s (QoS %d)", names[i], topics[i].qos);
+            relay_log(RELAY_LOG_WARNING, "mqtt", "MQTT subscribe failed: %s (QoS %d)", names[i], topics[i].qos);
             return false;
         }
     }
@@ -514,13 +490,10 @@ static bool subscribe(void)
     }
     if (pending) {
         for (topic_t i = TOPIC_RELAY; i <= TOPIC_RESET; ++i) {
-            if (pending & (1u << i)) log_push(LOG_WARNING, "MQTT SUBACK missing: %s", names[i]);
+            if (pending & (1u << i)) relay_log(RELAY_LOG_WARNING, "mqtt", "MQTT SUBACK missing: %s", names[i]);
         }
     }
-    EventBits_t bits = xEventGroupGetBits(connection_events);
-    return pending == 0 &&
-           (bits & (IP_READY | BROKER_CONNECTED | BROKER_DISCONNECTED)) ==
-               (IP_READY | BROKER_CONNECTED);
+    return pending == 0 && broker_attached();
 }
 
 static bool add_unsigned_json(cJSON *object, const char *key, uint64_t value)
@@ -568,7 +541,7 @@ static void report_state(void)
 {
     cJSON *state = cJSON_CreateObject();
     if (state == NULL) {
-        ESP_LOGW(TAG, "Could not allocate state report");
+        relay_log(RELAY_LOG_WARNING, TAG, "Could not allocate state report");
         return;
     }
     cJSON *time = cJSON_AddObjectToObject(state, "time");
@@ -591,9 +564,9 @@ static void report_state(void)
                  add_unsigned_json(cpu, "cores", 1) && add_network_state(state);
     char *payload = valid ? cJSON_PrintUnformatted(state) : NULL;
     if (payload == NULL) {
-        ESP_LOGW(TAG, "Could not encode state report");
+        relay_log(RELAY_LOG_WARNING, TAG, "Could not encode state report");
     } else if (publish(TOPIC_STATE, payload) < 0) {
-        ESP_LOGW(TAG, "Could not publish state report");
+        relay_log(RELAY_LOG_WARNING, TAG, "Could not publish state report");
     }
     free(payload);
     cJSON_Delete(state);
@@ -607,7 +580,7 @@ static bool settings_refresh(void)
     esp_err_t err = relay_http_get(&settings, "env", "text/plain", PU8266_ENV_LIMIT,
                                    &dotenv, &length);
     if (err != ESP_OK) {
-        log_push(LOG_WARNING, "Could not download Unit environment: %s", esp_err_to_name(err));
+        relay_log(RELAY_LOG_WARNING, TAG, "Could not download Unit environment: %s", esp_err_to_name(err));
         return false;
     }
     char *retagged = relay_config_keep_tag(dotenv, settings.tag, &length);
@@ -616,7 +589,7 @@ static bool settings_refresh(void)
     bool okay = relay_config_parse(retagged, length, &next) &&
                 strcmp(settings.uuid, next.uuid) == 0;
     if (!okay) {
-        log_push(LOG_WARNING, "Downloaded Unit environment is invalid or belongs to another Unit");
+        relay_log(RELAY_LOG_WARNING, TAG, "Downloaded Unit environment is invalid or belongs to another Unit");
         free(retagged);
         relay_config_free(&next);
         return false;
@@ -643,7 +616,7 @@ static bool settings_refresh(void)
     if (!transport_changed) {
         err = relay_config_save(retagged, length);
         if (err != ESP_OK) {
-            log_push(LOG_WARNING, "Could not save Unit environment: %s", esp_err_to_name(err));
+            relay_log(RELAY_LOG_WARNING, TAG, "Could not save Unit environment: %s", esp_err_to_name(err));
             free(retagged);
             relay_config_free(&next);
             return false;
@@ -652,17 +625,18 @@ static bool settings_refresh(void)
     if (wifi_changed) (void)esp_wifi_connect();
     relay_config_free(&settings);
     settings = next;
+    apply_log_settings();
     if (transport_changed) {
         char *small = realloc(retagged, length + 1);
         pending_dotenv = small ? small : retagged;
         pending_length = length;
         pending_until = monotonic_ms() + 45000;
         if (identity_changed) have_topics = false;
-        log_push(LOG_INFO, "New Unit environment will be saved after MQTT reconnects");
+        relay_log(RELAY_LOG_INFO, TAG, "New Unit environment will be saved after MQTT reconnects");
     } else {
         free(retagged);
         configure_output(&settings);
-        log_push(LOG_INFO, "Unit environment saved and applied");
+        relay_log(RELAY_LOG_INFO, TAG, "Unit environment saved and applied");
     }
     return true;
 }
@@ -672,8 +646,7 @@ static void restore_settings(void)
     mqtt_stop();
     relay_config_t previous = {0};
     if (relay_config_load(&previous) != ESP_OK) {
-        ESP_LOGE(TAG, "Could not reload the last saved .env; restarting");
-        restart();
+        restart("Could not reload the last saved environment");
         return;
     }
     (void)esp_wifi_disconnect();
@@ -681,10 +654,11 @@ static void restore_settings(void)
     if (wifi_configure(&previous) == ESP_OK) (void)esp_wifi_connect();
     relay_config_free(&settings);
     settings = previous;
+    apply_log_settings();
     have_topics = false;
     free(pending_dotenv);
     pending_dotenv = NULL;
-    log_push(LOG_WARNING, "New connection settings failed; restored last saved .env");
+    relay_log(RELAY_LOG_WARNING, TAG, "New connection settings failed; restored last saved .env");
 }
 
 static bool confirm_settings(void)
@@ -697,7 +671,7 @@ static bool confirm_settings(void)
     free(pending_dotenv);
     pending_dotenv = NULL;
     configure_output(&settings);
-    log_push(LOG_INFO, "Unit environment saved after confirming the new connection");
+    relay_log(RELAY_LOG_INFO, TAG, "Unit environment saved after confirming the new connection");
     return true;
 }
 
@@ -710,7 +684,7 @@ static bool update(cJSON *command)
         !*version->valuestring || !*name->valuestring || strlen(asset->valuestring) > 2048) {
         return false;
     }
-    log_push(LOG_INFO, "OTA requested for the %s tag",
+    relay_log(RELAY_LOG_INFO, TAG, "OTA requested for the %s tag",
              strcmp(settings.tag, version->valuestring) == 0 ? "installed" : "selected");
     char *dotenv = NULL;
     size_t length;
@@ -718,22 +692,21 @@ static bool update(cJSON *command)
     esp_err_t err = relay_http_get(&settings, "env", "text/plain", PU8266_ENV_LIMIT,
                                    &dotenv, &length);
     if (err != ESP_OK) {
-        log_push(LOG_WARNING, "OTA could not download the selected environment: %s", esp_err_to_name(err));
+        relay_log(RELAY_LOG_WARNING, TAG, "OTA could not download the selected environment: %s", esp_err_to_name(err));
     } else if (!relay_config_parse(dotenv, length, &next) ||
                strcmp(settings.uuid, next.uuid) != 0 ||
                strcmp(next.tag, version->valuestring) != 0) {
-        log_push(LOG_WARNING, "OTA environment does not match the Unit and requested tag");
+        relay_log(RELAY_LOG_WARNING, TAG, "OTA environment does not match the Unit and requested tag");
         err = ESP_ERR_INVALID_RESPONSE;
     } else {
-        log_push(LOG_INFO, "Downloading and verifying the OTA asset");
+        relay_log(RELAY_LOG_INFO, TAG, "Downloading and verifying the OTA asset");
         err = relay_http_install(&settings, asset->valuestring, dotenv, length);
-        if (err != ESP_OK) log_push(LOG_WARNING, "OTA installation failed: %s", esp_err_to_name(err));
+        if (err != ESP_OK) relay_log(RELAY_LOG_WARNING, TAG, "OTA installation failed: %s", esp_err_to_name(err));
     }
     relay_config_free(&next);
     free(dotenv);
     if (err == ESP_OK) {
-        log_push(LOG_INFO, "OTA staged; rebooting into the selected firmware");
-        restart();
+        restart("OTA staged for the selected firmware");
     }
     return err == ESP_OK;
 }
@@ -746,58 +719,66 @@ static void command_apply(const message_t *message)
     };
     const char *name = names[message->topic];
     if (!pu_text_valid((const char *)message->data, message->length)) {
-        log_push(LOG_WARNING, "Invalid text on MQTT input %s", name);
+        relay_log(RELAY_LOG_WARNING, TAG, "Invalid text on MQTT input %s", name);
         return;
     }
     cJSON *payload = cJSON_ParseWithOpts((const char *)message->data, NULL, true);
     const cJSON *command = cJSON_GetObjectItemCaseSensitive(payload, "command");
     if (!cJSON_IsObject(payload) || !cJSON_IsString(command) ||
         strcmp(command->valuestring, commands[message->topic]) != 0) {
-        log_push(LOG_WARNING, "Invalid command on MQTT input %s", name);
+        relay_log(RELAY_LOG_WARNING, TAG, "Invalid command on MQTT input %s", name);
         cJSON_Delete(payload);
         return;
     }
-    log_push(LOG_INFO, "Received Pepeunit command: %s", name);
+    relay_log(RELAY_LOG_INFO, TAG, "Received Pepeunit command: %s", name);
     bool success = true;
     switch (message->topic) {
     case TOPIC_UPDATE:
     case TOPIC_ENV:
         if (pending_dotenv != NULL) {
-            log_push(LOG_WARNING, "Cannot run %s while verifying new connection settings", name);
+            relay_log(RELAY_LOG_WARNING, TAG, "Cannot run %s while verifying new connection settings", name);
             break;
         }
         /* Release MQTT transport memory before opening HTTPS on ESP8266. */
+        flush_logs();
         mqtt_stop();
         success = message->topic == TOPIC_UPDATE ? update(payload) : settings_refresh();
         break;
     case TOPIC_MAP:
-        log_push(LOG_INFO, "Reloading topics and subscriptions on reconnect");
+        reload_topics = true;
+        flush_logs();
         mqtt_stop();
         break;
     case TOPIC_LOG_SYNC:
-        success = logs_publish(log_count);
-        if (success) log_push(LOG_INFO, "Log sync sent %u stored entries", log_count);
+        if (subscriptions_ready) {
+            unsigned sent = 0;
+            success = relay_log_publish(true, publish_logs, &sent);
+            if (success) relay_log(RELAY_LOG_INFO, TAG, "Log sync sent %u stored entries", sent);
+        } else {
+            success = false;
+        }
         break;
     case TOPIC_RESET:
-        restart();
+        restart("Reset command accepted");
         break;
     default:
         success = false;
         break;
     }
     cJSON_Delete(payload);
-    if (!success) log_push(LOG_WARNING, "Pepeunit command failed: %s", name);
+    if (!success) relay_log(RELAY_LOG_WARNING, TAG, "Pepeunit command failed: %s", name);
 }
 
 void app_main(void)
 {
     started_at_ms = monotonic_ms();
     if (relay_config_load(&settings) != ESP_OK) {
-        ESP_LOGE(TAG, "No valid .env configuration. Provision the pu_env partition.");
+        relay_log(RELAY_LOG_CRITICAL, TAG, "No valid .env configuration in pu_env partition");
+        relay_log_console();
         return;
     }
-    esp_log_level_set(TAG, ESP_LOG_DEBUG);
-    log_push(LOG_INFO, "Pepeunit relay environment loaded");
+    apply_log_settings();
+    relay_log(RELAY_LOG_INFO, TAG, "Pepeunit relay environment loaded");
     connection_events = xEventGroupCreate();
     network_commands = xQueueCreate(3, sizeof(message_t *));
     relay_commands = xQueueCreate(4, sizeof(message_t *));
@@ -805,44 +786,51 @@ void app_main(void)
     relay_lock = xSemaphoreCreateMutex();
     if (!connection_events || !network_commands || !relay_commands ||
         !subscribe_acks || !relay_lock) {
-        ESP_LOGE(TAG, "Not enough memory for relay startup");
+        relay_log(RELAY_LOG_CRITICAL, TAG, "Not enough memory for relay startup");
+        relay_log_console();
         return;
     }
     configure_output(&settings);
     if (xTaskCreate(relay_loop, "relay", 3072, NULL, 6, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Could not start relay task");
+        relay_log(RELAY_LOG_CRITICAL, TAG, "Could not start relay task");
+        relay_log_console();
         return;
     }
 
-    tcpip_adapter_init();
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
-    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&init));
-    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(wifi_configure(&settings));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    esp_err_t err = start_wifi();
+    if (err != ESP_OK) {
+        relay_log(RELAY_LOG_CRITICAL, "wifi", "Wi-Fi initialization failed: %s", esp_err_to_name(err));
+        relay_log_console();
+        return;
+    }
 
-    uint64_t wifi_attempt = 0, broker_attempt = 0;
+    uint64_t wifi_attempt = 0, broker_attempt = 0, topics_attempt = 0;
     uint64_t broker_started = 0, next_state = 0, next_output = 0;
     bool sntp_started = false, had_ip = false, waiting_for_clock = false;
-    bool current_topics = false;
+    bool current_topics = false, mqtt_failed = false;
     for (;;) {
         uint64_t now = monotonic_ms();
+        if (reload_topics) {
+            reload_topics = false;
+            current_topics = false;
+            broker_attempt = topics_attempt = now;
+        }
         if (pending_dotenv != NULL && now >= pending_until) {
             restore_settings();
+            current_topics = false;
+            topics_attempt = now;
             broker_attempt = now + 1000;
         }
         EventBits_t bits = xEventGroupGetBits(connection_events);
         bool ip_ready = (bits & IP_READY) != 0;
         if (ip_ready != had_ip) {
             if (ip_ready) {
-                log_push(LOG_INFO, "Wi-Fi connected; station has an IP address");
+                relay_log(RELAY_LOG_INFO, "wifi", "Wi-Fi connected; station has an IP address");
+                broker_attempt = topics_attempt = now;
             } else {
-                log_push(LOG_WARNING, "Wi-Fi connection lost; waiting to reconnect");
+                relay_log(RELAY_LOG_ERROR, "wifi", "Wi-Fi connection lost; waiting to reconnect");
                 wifi_attempt = now;
+                current_topics = false;
             }
             had_ip = ip_ready;
         }
@@ -850,9 +838,9 @@ void app_main(void)
             if (mqtt != NULL) mqtt_stop();
             if (now >= wifi_attempt) {
                 esp_err_t err = esp_wifi_connect();
-                if (err == ESP_OK) log_push(LOG_DEBUG, "Wi-Fi connection requested");
-                else log_push(LOG_DEBUG, "Wi-Fi connect request: %s", esp_err_to_name(err));
-                wifi_attempt = now + 5000;
+                if (err == ESP_OK) relay_log(RELAY_LOG_DEBUG, "wifi", "Wi-Fi connection requested");
+                else relay_log(RELAY_LOG_DEBUG, "wifi", "Wi-Fi connect request: %s", esp_err_to_name(err));
+                wifi_attempt = now + WIFI_RETRY_MS;
             }
         } else {
             if (!sntp_started) {
@@ -865,44 +853,56 @@ void app_main(void)
                                   relay_mqtt_tls(&settings);
             bool waiting = clock_required && epoch_ms() == 0;
             if (waiting != waiting_for_clock) {
-                if (waiting) log_push(LOG_INFO, "Waiting for SNTP time before TLS");
-                else if (epoch_ms()) log_push(LOG_INFO, "SNTP time synchronized; TLS can start");
+                if (waiting) relay_log(RELAY_LOG_INFO, "clock", "Waiting for SNTP time before TLS");
+                else if (epoch_ms()) relay_log(RELAY_LOG_INFO, "clock", "SNTP time synchronized; TLS can start");
                 waiting_for_clock = waiting;
             }
-            if (bits & BROKER_ERROR) {
-                xEventGroupClearBits(connection_events, BROKER_ERROR);
-                log_push(LOG_WARNING, "MQTT broker or transport reported an error");
-            }
-            if (mqtt != NULL && ((bits & BROKER_DISCONNECTED) ||
-                (!subscriptions_ready && now - broker_started > 12000))) {
-                log_push(LOG_WARNING, "%s; reconnecting MQTT",
-                         bits & BROKER_DISCONNECTED ? "MQTT disconnected" : "MQTT connection timed out");
+            if (mqtt != NULL && ((bits & (BROKER_DISCONNECTED | BROKER_ERROR)) ||
+                (!subscriptions_ready && now - broker_started > MQTT_CONNECT_TIMEOUT_MS))) {
+                const char *reason = (bits & BROKER_DISCONNECTED) ? "disconnected" :
+                    (bits & BROKER_ERROR) ? "transport failed" : "connection timed out";
+                relay_log(mqtt_failed ? RELAY_LOG_DEBUG : RELAY_LOG_ERROR,
+                          "mqtt", "MQTT %s; reconnect scheduled", reason);
+                mqtt_failed = true;
+                if (subscriptions_ready) {
+                    current_topics = false;
+                    topics_attempt = now;
+                }
                 mqtt_stop();
-                broker_attempt = now + 3000;
+                broker_attempt = monotonic_ms() + MQTT_RETRY_MS;
             }
             if (mqtt == NULL && now >= broker_attempt && !waiting) {
-                current_topics = topics_fetch();
-                if (have_topics && mqtt_start()) {
+                if ((!current_topics || !have_topics) && now >= topics_attempt) {
+                    current_topics = topics_fetch();
+                    topics_attempt = monotonic_ms() +
+                        (have_topics ? TOPIC_REFRESH_RETRY_MS : WIFI_RETRY_MS);
+                }
+                if (have_topics && (xEventGroupGetBits(connection_events) & IP_READY) &&
+                    mqtt_start()) {
                     broker_started = monotonic_ms();
                 } else {
-                    broker_attempt = monotonic_ms() + 3000;
+                    broker_attempt = monotonic_ms() + MQTT_RETRY_MS;
                 }
             }
-            if (mqtt != NULL && !subscriptions_ready && (bits & BROKER_CONNECTED) &&
-                !(bits & BROKER_DISCONNECTED)) {
-                log_push(LOG_INFO, "MQTT broker accepted connection; subscribing to inputs");
+            if (mqtt != NULL && !subscriptions_ready && broker_attached()) {
+                relay_log(RELAY_LOG_INFO, "mqtt", "MQTT broker accepted connection; subscribing to inputs");
                 subscriptions_ready = subscribe() && confirm_settings();
                 if (!subscriptions_ready) {
+                    relay_log(mqtt_failed ? RELAY_LOG_DEBUG : RELAY_LOG_ERROR,
+                              "mqtt", "MQTT subscriptions unavailable; reconnect scheduled");
+                    mqtt_failed = true;
                     mqtt_stop();
-                    broker_attempt = monotonic_ms() + 3000;
+                    broker_attempt = monotonic_ms() + MQTT_RETRY_MS;
                 } else {
+                    mqtt_failed = false;
                     xEventGroupSetBits(connection_events, BROKER_READY);
                     next_state = next_output = monotonic_ms();
-                    log_push(LOG_INFO, "MQTT ready; received %u subscription acknowledgements%s",
-                             (unsigned)(TOPIC_RESET + 1), current_topics ? "" : " using cached topics");
+                    relay_log(RELAY_LOG_INFO, "mqtt", "MQTT ready; received %u subscription acknowledgements%s",
+                              (unsigned)(TOPIC_RESET + 1), current_topics ? "" : " using cached topics");
                 }
             }
 
+            now = monotonic_ms();
             if (subscriptions_ready && now >= next_state) {
                 report_state();
                 next_state = now + (uint64_t)settings.state_interval * 1000;
@@ -913,20 +913,21 @@ void app_main(void)
                 strcpy(json, status_json);
                 xSemaphoreGive(relay_lock);
                 if (publish(TOPIC_LAST, json) < 0) {
-                    log_push(LOG_WARNING, "Could not publish last_command");
+                    relay_log(RELAY_LOG_WARNING, TAG, "Could not publish last_command");
                 }
                 next_output = now + RELAY_REPORT_INTERVAL_MS;
             }
-            if (subscriptions_ready && !current_topics && now - broker_started >= 30000) {
-                log_push(LOG_INFO, "Retrying the Pepeunit topic map download");
+            if (subscriptions_ready && !current_topics && now >= topics_attempt) {
+                relay_log(RELAY_LOG_DEBUG, "rest", "Retrying the Pepeunit topic map download");
                 mqtt_stop();
-                broker_attempt = now + 1000;
+                broker_attempt = now;
             }
         }
 
+        flush_logs();
         message_t *message = NULL;
         if (xQueueReceive(network_commands, &message, pdMS_TO_TICKS(100)) == pdTRUE) {
-            command_apply(message);
+            if (subscriptions_ready && broker_attached()) command_apply(message);
             free(message);
         }
     }

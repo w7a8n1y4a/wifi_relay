@@ -9,9 +9,9 @@
 
 #include "esp_http_client.h"
 #include "esp_image_format.h"
-#include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_tls.h"
+#include "relay_log.h"
 
 #define URL_LIMIT 2048
 #define OTA_BLOCK_BYTES 1024
@@ -36,7 +36,7 @@ bool relay_tls_prepare(void)
     esp_err_t err = esp_tls_set_global_ca_store(roots_start, roots_end - roots_start);
     if (err != ESP_OK) {
         esp_tls_free_global_ca_store();
-        ESP_LOGE("wifi_relay", "Could not load built-in TLS roots: %s", esp_err_to_name(err));
+        relay_log(RELAY_LOG_ERROR, "tls", "Could not load built-in TLS roots: %s", esp_err_to_name(err));
         return false;
     }
     ready = true;

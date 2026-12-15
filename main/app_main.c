@@ -1,9 +1,10 @@
 #include <stdatomic.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
-#include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -23,6 +24,29 @@
 #define MIN_SYNCED_EPOCH_MS UINT64_C(1577836800000)
 
 static const char *TAG = "wifi_relay";
+
+static void relay_log(pu_client_t *client, pu_log_level_t level, const char *format, ...)
+    __attribute__((format(printf, 3, 4)));
+
+static void relay_log(pu_client_t *client, pu_log_level_t level, const char *format, ...)
+{
+    char message[160];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    if (client != NULL) {
+#ifdef PU_CLIENT_HAS_COMPONENT_LOGGING
+        pu_client_log_component(client, level, TAG, "%s", message);
+#else
+        pu_client_log(client, level, "%s: %s", TAG, message);
+#endif
+        return;
+    }
+    static const char *const levels[] = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"};
+    printf("%lld ms %s %s: %s\n", (long long)(esp_timer_get_time() / 1000),
+           levels[level], TAG, message);
+}
 
 static const struct {
     const char *chip;
@@ -84,7 +108,6 @@ static bool get_flag(pu_client_t *client, const char *key)
 static void on_input(pu_client_t *client, const char *key, const char *topic,
                      const uint8_t *payload, size_t length, void *context)
 {
-    (void)client;
     (void)topic;
     relay_app_t *app = context;
     if (!key || strcmp(key, "relay_command") != 0 || !payload || length == 0 ||
@@ -94,7 +117,7 @@ static void on_input(pu_client_t *client, const char *key, const char *topic,
     queued_command_t message = {.len = length};
     memcpy(message.bytes, payload, length);
     if (xQueueSend(app->commands, &message, 0) != pdPASS) {
-        ESP_LOGW(TAG, "Relay command queue full");
+        relay_log(client, PU_LOG_WARNING, "Relay command queue full");
     }
 }
 
@@ -119,7 +142,7 @@ static bool read_settings(pu_client_t *client, relay_settings_t *settings)
         pin = default_gpio();
     }
     if (pin < 0 || pin >= GPIO_NUM_MAX || !GPIO_IS_VALID_OUTPUT_GPIO((gpio_num_t)pin)) {
-        ESP_LOGE(TAG, "Select a valid relay output GPIO for %s", compiled_chip());
+        relay_log(client, PU_LOG_ERROR, "Select a valid relay output GPIO for %s", compiled_chip());
         return false;
     }
     int64_t frequency = 10000;
@@ -221,7 +244,7 @@ static void publish_status(void *context)
                 state == ESP_OTA_IMG_PENDING_VERIFY) {
                 esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
                 if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "OTA confirmation failed: %s", esp_err_to_name(err));
+                    relay_log(app->client, PU_LOG_ERROR, "OTA confirmation failed: %s", esp_err_to_name(err));
                     continue;
                 }
             }
@@ -229,8 +252,8 @@ static void publish_status(void *context)
         }
         esp_err_t err = pu_client_publish_to_topics(app->client, "last_command", status.text);
         if (err != ESP_OK) {
-            pu_client_log(app->client, PU_LOG_WARNING, "Could not publish last_command: %s",
-                          esp_err_to_name(err));
+            relay_log(app->client, PU_LOG_WARNING, "Could not publish last_command: %s",
+                      esp_err_to_name(err));
         }
     }
 }
@@ -276,6 +299,7 @@ static void run_relay(relay_app_t *app)
         if (atomic_exchange(&app->settings_changed, false)) {
             if (transport_mode_changed(app)) {
                 stop_output(&current);
+                relay_log(app->client, PU_LOG_CRITICAL, "Transport settings changed; restarting device");
                 esp_restart();
             }
             relay_settings_t next;
@@ -291,7 +315,7 @@ static void run_relay(relay_app_t *app)
                     esp_err_t err = start_output(&next);
                     if (err != ESP_OK) {
                         drive_inactive(next.gpio, next.active_low);
-                        ESP_LOGE(TAG, "PWM setup failed: %s", esp_err_to_name(err));
+                        relay_log(app->client, PU_LOG_ERROR, "PWM setup failed: %s", esp_err_to_name(err));
                         valid = false;
                     }
                 }
@@ -315,7 +339,7 @@ static void run_relay(relay_app_t *app)
         relay_poll(&state, current.timers_enabled, now, epoch);
         if (received && current.gpio >= 0 &&
             !relay_receive(&state, message.bytes, message.len, current.timers_enabled, now, epoch)) {
-            ESP_LOGW(TAG, "Rejected invalid or disabled relay command");
+            relay_log(app->client, PU_LOG_WARNING, "Rejected invalid or disabled relay command");
         }
         if (current.gpio >= 0 && state.duty != applied) {
             esp_err_t err = set_output(&current, state.duty);
@@ -326,7 +350,7 @@ static void run_relay(relay_app_t *app)
                 current.gpio = -1;
                 state.duty = 0;
                 state.action = RELAY_ACTION_NONE;
-                ESP_LOGE(TAG, "PWM output disabled: %s", esp_err_to_name(err));
+                relay_log(app->client, PU_LOG_ERROR, "PWM output disabled: %s", esp_err_to_name(err));
             }
         }
 
@@ -347,18 +371,19 @@ void app_main(void)
     static relay_app_t app;
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Wi-Fi NVS could not be initialized: %s", esp_err_to_name(err));
+        relay_log(NULL, PU_LOG_CRITICAL, "Wi-Fi NVS could not be initialized: %s", esp_err_to_name(err));
         return;
     }
     err = relay_provision(&app.boot);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Provision a Pepeunit .env before connecting the relay: %s", esp_err_to_name(err));
+        relay_log(NULL, PU_LOG_CRITICAL, "Provision a Pepeunit .env before connecting the relay: %s",
+                  esp_err_to_name(err));
         return;
     }
     app.commands = xQueueCreate(8, sizeof(queued_command_t));
     app.reports = xQueueCreate(1, sizeof(queued_status_t));
     if (!app.commands || !app.reports) {
-        ESP_LOGE(TAG, "Relay queues could not be created");
+        relay_log(NULL, PU_LOG_CRITICAL, "Relay queues could not be created");
         if (app.commands) {
             vQueueDelete(app.commands);
         }
@@ -388,7 +413,8 @@ void app_main(void)
     if (err == ESP_OK && xTaskCreate(publish_status, "relay_status", 4096, &app, 3, NULL) == pdPASS) {
         run_relay(&app);
     }
-    ESP_LOGE(TAG, "Relay startup failed: %s", esp_err_to_name(err == ESP_OK ? ESP_ERR_NO_MEM : err));
+    relay_log(app.client, PU_LOG_CRITICAL, "Relay startup failed: %s",
+              esp_err_to_name(err == ESP_OK ? ESP_ERR_NO_MEM : err));
     if (app.client) {
         pu_client_destroy(app.client);
     }
