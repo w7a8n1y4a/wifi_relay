@@ -817,41 +817,8 @@ static void command_apply(message_t *message)
     if (!success) relay_log(RELAY_LOG_WARNING, TAG, "Pepeunit command failed: %s", name);
 }
 
-void app_main(void)
+static void run_network(void)
 {
-    started_at_ms = monotonic_ms();
-    if (relay_config_load(&settings) != ESP_OK) {
-        relay_log(RELAY_LOG_CRITICAL, TAG, "No valid .env configuration in pu_env partition");
-        relay_log_console();
-        return;
-    }
-    apply_log_settings();
-    relay_log(RELAY_LOG_INFO, TAG, "Pepeunit relay environment loaded");
-    connection_events = xEventGroupCreate();
-    network_commands = xQueueCreate(3, sizeof(message_t *));
-    relay_commands = xQueueCreate(4, sizeof(message_t *));
-    subscribe_acks = xQueueCreate(TOPIC_RESET + 1, sizeof(int));
-    relay_lock = xSemaphoreCreateMutex();
-    if (!connection_events || !network_commands || !relay_commands ||
-        !subscribe_acks || !relay_lock) {
-        relay_log(RELAY_LOG_CRITICAL, TAG, "Not enough memory for relay startup");
-        relay_log_console();
-        return;
-    }
-    configure_output(&settings);
-    if (xTaskCreate(relay_loop, "relay", 3072, NULL, 6, NULL) != pdPASS) {
-        relay_log(RELAY_LOG_CRITICAL, TAG, "Could not start relay task");
-        relay_log_console();
-        return;
-    }
-
-    esp_err_t err = start_wifi();
-    if (err != ESP_OK) {
-        relay_log(RELAY_LOG_CRITICAL, "wifi", "Wi-Fi initialization failed: %s", esp_err_to_name(err));
-        relay_log_console();
-        return;
-    }
-
     uint64_t wifi_attempt = 0, broker_attempt = 0, topics_attempt = 0;
     uint64_t broker_started = 0, next_state = 0, next_output = 0;
     uint32_t topic_retry_ms = TOPIC_REFRESH_RETRY_MS;
@@ -987,4 +954,42 @@ void app_main(void)
             else free(message);
         }
     }
+}
+
+void app_main(void)
+{
+    started_at_ms = monotonic_ms();
+    if (relay_config_load(&settings) != ESP_OK) {
+        relay_log(RELAY_LOG_CRITICAL, TAG, "No valid .env configuration in pu_env partition");
+        relay_log_console();
+        return;
+    }
+    apply_log_settings();
+    relay_log(RELAY_LOG_INFO, TAG, "Pepeunit relay environment loaded");
+    connection_events = xEventGroupCreate();
+    network_commands = xQueueCreate(3, sizeof(message_t *));
+    relay_commands = xQueueCreate(4, sizeof(message_t *));
+    subscribe_acks = xQueueCreate(TOPIC_RESET + 1, sizeof(int));
+    relay_lock = xSemaphoreCreateMutex();
+    if (!connection_events || !network_commands || !relay_commands ||
+        !subscribe_acks || !relay_lock) {
+        relay_log(RELAY_LOG_CRITICAL, TAG, "Not enough memory for relay startup");
+        relay_log_console();
+        return;
+    }
+    configure_output(&settings);
+    if (xTaskCreate(relay_loop, "relay", 3072, NULL, 6, NULL) != pdPASS) {
+        relay_log(RELAY_LOG_CRITICAL, TAG, "Could not start relay task");
+        relay_log_console();
+        return;
+    }
+
+    esp_err_t err = start_wifi();
+    if (err != ESP_OK) {
+        relay_log(RELAY_LOG_CRITICAL, "wifi", "Wi-Fi initialization failed: %s", esp_err_to_name(err));
+        relay_log_console();
+        return;
+    }
+
+    run_network();
 }
