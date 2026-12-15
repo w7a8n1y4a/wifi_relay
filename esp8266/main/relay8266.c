@@ -11,6 +11,7 @@
 #include "driver/rtc.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -675,64 +676,90 @@ static bool confirm_settings(void)
     return true;
 }
 
+/* Owns the command object and keeps only the fields needed by the current phase. */
 static bool update(cJSON *command)
 {
-    const cJSON *version = cJSON_GetObjectItemCaseSensitive(command, "pu_tag_version");
-    const cJSON *asset = cJSON_GetObjectItemCaseSensitive(command, "asset_url");
+    cJSON *version = cJSON_GetObjectItemCaseSensitive(command, "pu_tag_version");
+    cJSON *asset = cJSON_GetObjectItemCaseSensitive(command, "asset_url");
     const cJSON *name = cJSON_GetObjectItemCaseSensitive(command, "asset_name");
     if (!cJSON_IsString(version) || !cJSON_IsString(asset) || !cJSON_IsString(name) ||
         !*version->valuestring || !*name->valuestring || strlen(asset->valuestring) > 2048) {
+        cJSON_Delete(command);
         return false;
     }
-    relay_log(RELAY_LOG_INFO, TAG, "OTA requested for the %s tag",
+    cJSON_DetachItemViaPointer(command, version);
+    cJSON_DetachItemViaPointer(command, asset);
+    cJSON_Delete(command);
+
+    relay_log(RELAY_LOG_INFO, "ota", "Downloading and verifying firmware for the %s tag",
              strcmp(settings.tag, version->valuestring) == 0 ? "installed" : "selected");
-    char *dotenv = NULL;
-    size_t length;
-    relay_config_t next = {0};
-    esp_err_t err = relay_http_get(&settings, "env", "text/plain", PU8266_ENV_LIMIT,
-                                   &dotenv, &length);
+    relay_log_console();
+    const esp_partition_t *partition;
+    esp_err_t err = relay_http_download_firmware(&settings, asset->valuestring, &partition);
+    cJSON_Delete(asset);
     if (err != ESP_OK) {
-        relay_log(RELAY_LOG_WARNING, TAG, "OTA could not download the selected environment: %s", esp_err_to_name(err));
+        relay_log(RELAY_LOG_ERROR, "ota", "Firmware download or verification failed: %s", esp_err_to_name(err));
+        cJSON_Delete(version);
+        return false;
+    }
+
+    /* The asset's TLS stream is closed before allocating the downloaded environment. */
+    relay_log(RELAY_LOG_INFO, "ota", "Firmware verified; downloading the selected environment");
+    relay_log_console();
+    char *dotenv = NULL;
+    size_t length = 0;
+    relay_config_t next = {0};
+    err = relay_http_get(&settings, "env", "text/plain", PU8266_ENV_LIMIT, &dotenv, &length);
+    if (err != ESP_OK) {
+        relay_log(RELAY_LOG_WARNING, "ota", "Could not download the selected environment: %s", esp_err_to_name(err));
     } else if (!relay_config_parse(dotenv, length, &next) ||
                strcmp(settings.uuid, next.uuid) != 0 ||
                strcmp(next.tag, version->valuestring) != 0) {
-        relay_log(RELAY_LOG_WARNING, TAG, "OTA environment does not match the Unit and requested tag");
+        relay_log(RELAY_LOG_WARNING, "ota", "Environment does not match the Unit and requested tag");
         err = ESP_ERR_INVALID_RESPONSE;
-    } else {
-        relay_log(RELAY_LOG_INFO, TAG, "Downloading and verifying the OTA asset");
-        err = relay_http_install(&settings, asset->valuestring, dotenv, length);
-        if (err != ESP_OK) relay_log(RELAY_LOG_WARNING, TAG, "OTA installation failed: %s", esp_err_to_name(err));
     }
     relay_config_free(&next);
+    cJSON_Delete(version);
+    if (err == ESP_OK) {
+        err = relay_config_stage(dotenv, length, partition->address);
+        if (err != ESP_OK) relay_log(RELAY_LOG_ERROR, "ota", "Could not stage environment: %s", esp_err_to_name(err));
+    }
     free(dotenv);
+    if (err == ESP_OK) {
+        err = esp_ota_set_boot_partition(partition);
+        if (err != ESP_OK) relay_log(RELAY_LOG_ERROR, "ota", "Could not select boot partition: %s", esp_err_to_name(err));
+    }
     if (err == ESP_OK) {
         restart("OTA staged for the selected firmware");
     }
     return err == ESP_OK;
 }
 
-static void command_apply(const message_t *message)
+static void command_apply(message_t *message)
 {
     static const char *const commands[] = {
         [TOPIC_UPDATE] = "Update", [TOPIC_ENV] = "EnvUpdate", [TOPIC_MAP] = "IOTopicsUpdate",
         [TOPIC_LOG_SYNC] = "LogSync", [TOPIC_RESET] = "Reset",
     };
-    const char *name = names[message->topic];
+    topic_t topic = message->topic;
+    const char *name = names[topic];
     if (!pu_text_valid((const char *)message->data, message->length)) {
         relay_log(RELAY_LOG_WARNING, TAG, "Invalid text on MQTT input %s", name);
+        free(message);
         return;
     }
     cJSON *payload = cJSON_ParseWithOpts((const char *)message->data, NULL, true);
+    free(message);
     const cJSON *command = cJSON_GetObjectItemCaseSensitive(payload, "command");
     if (!cJSON_IsObject(payload) || !cJSON_IsString(command) ||
-        strcmp(command->valuestring, commands[message->topic]) != 0) {
+        strcmp(command->valuestring, commands[topic]) != 0) {
         relay_log(RELAY_LOG_WARNING, TAG, "Invalid command on MQTT input %s", name);
         cJSON_Delete(payload);
         return;
     }
     relay_log(RELAY_LOG_INFO, TAG, "Received Pepeunit command: %s", name);
     bool success = true;
-    switch (message->topic) {
+    switch (topic) {
     case TOPIC_UPDATE:
     case TOPIC_ENV:
         if (pending_dotenv != NULL) {
@@ -742,7 +769,12 @@ static void command_apply(const message_t *message)
         /* Release MQTT transport memory before opening HTTPS on ESP8266. */
         flush_logs();
         mqtt_stop();
-        success = message->topic == TOPIC_UPDATE ? update(payload) : settings_refresh();
+        if (topic == TOPIC_UPDATE) {
+            success = update(payload);
+            payload = NULL;
+        } else {
+            success = settings_refresh();
+        }
         break;
     case TOPIC_MAP:
         reload_topics = true;
@@ -928,7 +960,7 @@ void app_main(void)
         message_t *message = NULL;
         if (xQueueReceive(network_commands, &message, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (subscriptions_ready && broker_attached()) command_apply(message);
-            free(message);
+            else free(message);
         }
     }
 }

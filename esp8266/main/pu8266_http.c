@@ -10,6 +10,7 @@
 #include "esp_http_client.h"
 #include "esp_image_format.h"
 #include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "esp_tls.h"
 #include "relay_log.h"
 
@@ -137,7 +138,8 @@ esp_err_t relay_http_get(const relay_config_t *config, const char *resource,
         http_close(client);
         return ESP_ERR_INVALID_RESPONSE;
     }
-    char *text = malloc(limit + 1);
+    size_t capacity = length > 0 ? (size_t)length : limit;
+    char *text = malloc(capacity + 1);
     if (text == NULL) {
         http_close(client);
         return ESP_ERR_NO_MEM;
@@ -145,12 +147,12 @@ esp_err_t relay_http_get(const relay_config_t *config, const char *resource,
     size_t used = 0;
     int count = 0;
     do {
-        count = esp_http_client_read(client, text + used, limit + 1 - used);
+        count = esp_http_client_read(client, text + used, capacity + 1 - used);
         if (count <= 0) break;
         used += (size_t)count;
-    } while (used <= limit);
+    } while (used <= capacity);
     http_close(client);
-    if (count < 0 || used == 0 || used > limit ||
+    if (count < 0 || used == 0 || used > capacity ||
         (length > 0 && used != (size_t)length)) {
         free(text);
         return ESP_ERR_INVALID_RESPONSE;
@@ -191,7 +193,8 @@ static esp_http_client_handle_t open_asset(const relay_config_t *config,
                                            header_data_t *headers)
 {
     if (strlen(url) > URL_LIMIT) return NULL;
-    char *current = strdup(url);
+    const char *current = url;
+    char *redirected = NULL;
     bool secure_only = strncmp(url, "https://", 8) == 0;
     esp_http_client_handle_t result = NULL;
     for (int hop = 0; hop < 5 && current != NULL; ++hop) {
@@ -211,12 +214,12 @@ static esp_http_client_handle_t open_asset(const relay_config_t *config,
         http_close(client);
         free(headers->location);
         headers->location = NULL;
-        free(current);
-        current = next;
+        free(redirected);
+        current = redirected = next;
     }
     free(headers->location);
     headers->location = NULL;
-    free(current);
+    free(redirected);
     return result;
 }
 
@@ -286,15 +289,20 @@ static esp_err_t read_app_header(esp_http_client_handle_t client, char *block,
     return ESP_ERR_INVALID_RESPONSE;
 }
 
-esp_err_t relay_http_install(const relay_config_t *config, const char *url,
-                             const char *dotenv, size_t length)
+esp_err_t relay_http_download_firmware(const relay_config_t *config, const char *url,
+                                       const esp_partition_t **destination)
 {
+    *destination = NULL;
     const esp_partition_t *partition = esp_ota_get_next_update_partition(NULL);
     if (!partition) return ESP_ERR_NOT_FOUND;
-    int expected;
+    int expected = 0;
     header_data_t headers = {0};
+    relay_log(RELAY_LOG_DEBUG, "ota", "Free heap before opening firmware HTTPS: %u bytes",
+              (unsigned)esp_get_free_heap_size());
     esp_http_client_handle_t client = open_asset(config, url, &expected, &headers);
     if (!client) return ESP_FAIL;
+    relay_log(RELAY_LOG_DEBUG, "ota", "Firmware headers received; free heap: %u bytes",
+              (unsigned)esp_get_free_heap_size());
     char *block = malloc(OTA_BLOCK_BYTES);
     ota_image_head_t head;
     esp_err_t error = block ? read_app_header(client, block, &expected, &head) : ESP_ERR_NO_MEM;
@@ -318,6 +326,8 @@ esp_err_t relay_http_install(const relay_config_t *config, const char *url,
     while (error == ESP_OK) {
         int count = esp_http_client_read(client, block, OTA_BLOCK_BYTES);
         if (count < 0) {
+            relay_log(RELAY_LOG_ERROR, "ota", "Firmware read failed after %u app bytes; free heap: %u bytes",
+                      (unsigned)total, (unsigned)esp_get_free_heap_size());
             error = ESP_FAIL;
         } else if (count == 0) {
             break;
@@ -339,7 +349,6 @@ esp_err_t relay_http_install(const relay_config_t *config, const char *url,
         error = ESP_ERR_INVALID_RESPONSE;
     }
     if (error == ESP_OK) error = ended;
-    if (error == ESP_OK) error = relay_config_stage(dotenv, length, partition->address);
-    if (error == ESP_OK) error = esp_ota_set_boot_partition(partition);
+    if (error == ESP_OK) *destination = partition;
     return error;
 }
