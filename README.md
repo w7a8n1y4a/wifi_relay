@@ -130,6 +130,21 @@ When `PIN_RELAY=-1`, the firmware uses the default GPIO for its platform.
     "codec": "json",
     "qos": 1,
     "description": "Set relay duty, apply it for a duration, or schedule a pulse.",
+    "examples": {
+      "Turn on": {
+        "command_type": "set",
+        "target_duty": 65536
+      },
+      "Turn off": {
+        "command_type": "set",
+        "target_duty": 0
+      },
+      "Pulse for 3 seconds": {
+        "command_type": "duration",
+        "target_duty": 65536,
+        "duration": 3000
+      }
+    },
     "fields": {
       "command_type": {
         "type": "string",
