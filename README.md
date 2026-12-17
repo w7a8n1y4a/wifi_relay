@@ -28,10 +28,13 @@ The device publishes its last accepted command on `last_command` every 5 seconds
 
 1. Create a Wi-Fi Relay Unit in Pepeunit. Select the tag manually under **Version** and choose `wifi-relay-CHIP.bin` for your device's chip under **Release asset**. The same file is used for USB installation and OTA updates.
 2. In **Environment variables**, enter the network name in `PUC_WIFI_SSID` and the password in `PUC_WIFI_PASS`. Leave the password empty for an open network. Set `PIN_RELAY` to the GPIO wired to the relay and `RELAY_ACTIVE_LOW=true` for an active-low module. Save the settings.
-3. In **Unit files**, download the selected firmware and `.env`. Connect the board over USB and write both files from your download directory. [Install esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32/installation.html).
+3. In **Unit files**, download the selected firmware and `.env`. Connect the board over USB. Erase its flash, then write both files from your download directory. [Install esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32/installation.html).
+
+   The erase step deletes all existing data on the board's flash. For ESP32-S31, use esptool 5.3.0 or later. [esptool 5.3.0 release notes](https://github.com/espressif/esptool/releases/tag/v5.3.0).
 
    ```sh
-   esptool --port PORT --after no-reset write-flash 0x0 wifi-relay-CHIP.bin
+   esptool --port PORT --after no-reset erase-flash &&
+   esptool --port PORT --after no-reset write-flash 0x0 wifi-relay-CHIP.bin &&
    esptool --port PORT write-flash 0x1C000 .env
    ```
 
