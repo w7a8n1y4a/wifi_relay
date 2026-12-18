@@ -40,11 +40,11 @@ docs:
   algorithm: |
     The relay starts inactive. Send a JSON object of up to 256 bytes to `relay_command`. Duty ranges from `0` to `65536`. Use `0` or `65536` for a mechanical relay. Intermediate values are intended for transistor drivers. `duration` is in milliseconds and `time_run` is a Unix timestamp in milliseconds.
 
-    | Command | Example | Result |
-    | --- | --- | --- |
-    | `set` | `{"command_type":"set","target_duty":65536}` | Holds the requested duty |
-    | `duration` | `{"command_type":"duration","target_duty":65536,"duration":3000}` | Holds the duty for 3 seconds, then switches off |
-    | `timer` | `{"command_type":"timer","target_duty":65536,"duration":1000,"time_run":1893456000000}` | Starts a pulse at the specified time after clock sync. Requires `FF_TIMER_COMMAND_ENABLE=true` |
+    | Command | Result |
+    | --- | --- |
+    | `set` | Holds the requested duty |
+    | `duration` | Holds the duty for the specified duration, then switches off |
+    | `timer` | Starts a pulse at the specified time after clock sync. Requires `FF_TIMER_COMMAND_ENABLE=true` |
 
     The device publishes its last accepted command on `last_command` every 5 seconds. The initial report is `null`. Pepeunit provides the standard V1 state, logs, environment update, topic update, OTA, and reset topics.
   schema:
