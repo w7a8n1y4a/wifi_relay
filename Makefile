@@ -10,7 +10,7 @@ JOBS ?= 4
 SDK_COMMIT := e6c340e64a4cf39359e4ca57647e76322aeed00d
 SDK_URL ?= https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_esp_idf_client.git
 LOCAL_SDK := $(abspath ../../../libs/pepeunit_esp_idf_client)
-SDK_DIR ?= $(if $(wildcard $(LOCAL_SDK)/include/pu_client.h),$(LOCAL_SDK),$(CURDIR)/.deps/pepeunit_esp_idf_client)
+SDK_DIR ?= $(if $(wildcard $(LOCAL_SDK)/.git $(LOCAL_SDK)/include/pu_client.h),$(LOCAL_SDK),$(CURDIR)/.deps/pepeunit_esp_idf_client)
 ESP32_TARGETS := esp32 esp32s2 esp32s3 esp32c2 esp32c3 esp32c5 esp32c6 esp32c61 esp32s31
 TARGETS := $(ESP32_TARGETS) esp8266
 
@@ -42,10 +42,12 @@ targets:
 	@printf '%s\n' $(TARGETS)
 
 sdk:
-	@if [ ! -f "$(SDK_DIR)/include/pu_client.h" ]; then \
+	@if [ ! -e "$(SDK_DIR)/.git" ] && [ ! -f "$(SDK_DIR)/include/pu_client.h" ]; then \
 	  mkdir -p "$(dir $(SDK_DIR))" && \
-	  git clone --no-checkout "$(SDK_URL)" "$(SDK_DIR)" && \
-	  git -C "$(SDK_DIR)" checkout --detach "$(SDK_COMMIT)"; \
+	  git clone --no-checkout "$(SDK_URL)" "$(SDK_DIR)"; \
+	fi
+	@if [ -e "$(SDK_DIR)/.git" ] && ! git -C "$(SDK_DIR)" cat-file -e '$(SDK_COMMIT)^{commit}'; then \
+	  git -C "$(SDK_DIR)" fetch "$(SDK_URL)" "$(SDK_COMMIT)"; \
 	fi
 
 ifeq ($(TARGET),esp8266)
@@ -67,11 +69,17 @@ ENV_OFFSET := 0x1C000
 ENV_BYTES := 16384
 
 prepare: sdk
+	rm -rf "$(SDK_STAGE)"
 	mkdir -p "$(SDK_STAGE)"
 	cp CMakeLists.txt sdkconfig.defaults partitions.csv "$(PROJECT)/"
 	cp -R main common "$(PROJECT)/"
-	cp -R "$(SDK_DIR)/CMakeLists.txt" "$(SDK_DIR)/Kconfig" "$(SDK_DIR)/idf_component.yml" \
-	  "$(SDK_DIR)/include" "$(SDK_DIR)/src" "$(SDK_STAGE)/"
+	@if [ -e "$(SDK_DIR)/.git" ]; then \
+	  git -C "$(SDK_DIR)" archive "$(SDK_COMMIT)" CMakeLists.txt Kconfig idf_component.yml include src | \
+	    tar -x -C "$(SDK_STAGE)"; \
+	else \
+	  cp -R "$(SDK_DIR)/CMakeLists.txt" "$(SDK_DIR)/Kconfig" "$(SDK_DIR)/idf_component.yml" \
+	    "$(SDK_DIR)/include" "$(SDK_DIR)/src" "$(SDK_STAGE)/"; \
+	fi
 	patch --batch --forward --quiet -p1 -d "$(SDK_STAGE)" < patches/esp-idf-client-merged-ota.patch
 
 build: prepare
